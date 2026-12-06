@@ -5,7 +5,7 @@
  * between requests, so any instance can answer any request. Authentication is NOT handled
  * here — the deployment terminates OAuth at the gateway in front of this listener.
  */
-import { isLegacyRequest } from '@modelcontextprotocol/server';
+import { createMcpHandler, isLegacyRequest } from '@modelcontextprotocol/server';
 import { toNodeHandler, toWebRequest } from '@modelcontextprotocol/node';
 import { createModernHandler } from './modern-bridge.js';
 import Fastify, {
@@ -13,7 +13,6 @@ import Fastify, {
   type FastifyInstance,
   type FastifyServerOptions,
 } from 'fastify';
-import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import * as Sentry from '@sentry/node';
 import { httpErrorAnswer, UNEXPECTED_ERROR_MESSAGE } from './errors.js';
 import { createMcpServer } from './mcp-core.js';
@@ -118,30 +117,26 @@ export function buildMcpHttpApp(opts?: BuildMcpHttpAppOptions): FastifyInstance 
       await modernNode(request.raw, reply.raw, request.body);
       return;
     }
-    // The transport writes status, headers and body straight to the raw response
-    // (including SSE frames), so Fastify must stop managing this reply.
+    // The SDK builds a new server for each request from this factory, so any instance can
+    // answer any request. `responseMode: 'sse'` sends an SSE comment every 15 s from the start,
+    // as the 2025 transport does, so an idle proxy does not cut a long call. The handler is
+    // built per request so the factory can use this request's logger.
+    const handler = createMcpHandler(() => createMcpServer({ logger: request.log }), {
+      responseMode: 'sse',
+      onerror: (error) => {
+        request.log.error({ err: error }, 'MCP HTTP transport failed');
+        Sentry.captureException(error);
+      },
+    });
+    const nodeHandler = toNodeHandler(handler);
+
+    // The handler writes status, headers and body straight to the raw response (including SSE
+    // frames), so Fastify must stop managing this reply. Built above, so a handler that cannot
+    // be built still gets the error handler's JSON-RPC envelope.
     reply.hijack();
 
-    // Stateless mode requires a fresh transport per request: the SDK throws when one is
-    // reused, because concurrent clients would collide on JSON-RPC message ids. The
-    // server is per-request for the same reason; tool registration is in-memory only.
-    const server = createMcpServer({ logger: request.log });
-    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
-
-    let disposed = false;
-    const dispose = () => {
-      if (disposed) return;
-      disposed = true;
-      void transport.close().catch(() => undefined);
-      void server.close().catch(() => undefined);
-    };
-    // Fires on normal completion and on client disconnect; a disconnect mid-call is the
-    // client cancelling, so tearing the server down is the intended behavior.
-    reply.raw.on('close', dispose);
-
     try {
-      await server.connect(transport);
-      await transport.handleRequest(request.raw, reply.raw, request.body);
+      await nodeHandler(request.raw, reply.raw, request.body);
     } catch (err) {
       const error = err instanceof Error ? err : new Error(String(err), { cause: err });
       request.log.error({ err: error }, 'MCP HTTP transport failed');
@@ -154,7 +149,8 @@ export function buildMcpHttpApp(opts?: BuildMcpHttpAppOptions): FastifyInstance 
       } else {
         reply.raw.end();
       }
-      dispose();
+    } finally {
+      await handler.close().catch(() => undefined);
     }
   });
 

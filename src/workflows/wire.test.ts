@@ -41,7 +41,8 @@ it('exposes complete skills and the viewer without calling external platforms', 
       .then(JSON.parse);
     expect(resource.result.contents[0].text).toContain('name:');
     const tools = await (await handler.fetch(rpc('tools/list'))).text().then(JSON.parse);
-    expect(tools.result.tools).toHaveLength(9);
+    // 8 tools of the server, the upstream open_subtitle_file and this fork's subtitle viewer.
+    expect(tools.result.tools).toHaveLength(10);
     expect(
       tools.result.tools.filter((tool: { name: string }) => tool.name === 'get_transcript')
     ).toHaveLength(1);

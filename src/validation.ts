@@ -7,6 +7,7 @@ import {
   NotFoundError,
   UNKNOWN_FAILURE_MESSAGE,
   ValidationError,
+  VIDEO_GONE_REASONS,
   YtDlpError,
 } from './errors.js';
 import {
@@ -18,6 +19,7 @@ import {
   captureVideoFrame,
   getImageWidth,
   whisperMaxDurationSeconds,
+  measuredAudioSeconds,
   mapVideoInfo,
   resolveSubtitleFormat,
   type SubtitleFormat,
@@ -55,8 +57,6 @@ export const ALLOWED_VIDEO_DOMAINS = [
   'www.vimeo.com',
   'facebook.com',
   'www.facebook.com',
-  'fb.watch',
-  'fb.com',
   'm.facebook.com',
   'bilibili.com',
   'www.bilibili.com',
@@ -70,7 +70,6 @@ export const ALLOWED_VIDEO_DOMAINS = [
   'reddit.com',
   'www.reddit.com',
   'old.reddit.com',
-  'v.redd.it',
 ] as const;
 
 /**
@@ -174,6 +173,18 @@ export function isValidYouTubeUrl(url: string): boolean {
 }
 
 /**
+ * Share links that yt-dlp opens only through the generic extractor, which no run loads
+ * (ADR 009): Facebook `/share/v/…` and `/share/r/…`, Reddit `/r/<sub>/s/<id>`. Refused here,
+ * so that the caller gets the invalid-URL text, which asks for the full page link.
+ */
+function isGenericOnlyShareLink(hostname: string, pathname: string): boolean {
+  const platform = extractPlatformFromUrl(`https://${hostname}/`);
+  if (platform === 'facebook') return /^\/share\//i.test(pathname);
+  if (platform === 'reddit') return /^\/r\/[^/]+\/s\//i.test(pathname);
+  return false;
+}
+
+/**
  * Checks if the input is a supported video URL or a bare YouTube-like ID.
  * For strings without a scheme, treats as YouTube ID only if it looks like one (safe chars, length).
  */
@@ -189,8 +200,10 @@ export function isValidSupportedUrl(url: string): boolean {
     try {
       const urlObj = new URL(trimmed);
       const hostname = urlObj.hostname.toLowerCase();
-      return ALLOWED_VIDEO_DOMAINS.some(
-        (domain) => hostname === domain || hostname.endsWith(`.${domain}`)
+      return (
+        ALLOWED_VIDEO_DOMAINS.some(
+          (domain) => hostname === domain || hostname.endsWith(`.${domain}`)
+        ) && !isGenericOnlyShareLink(hostname, urlObj.pathname)
       );
     } catch {
       return false;
@@ -470,7 +483,15 @@ async function downloadWithAutoDiscover(
         false
       );
       if (cached) return cached;
-      const content = await downloadTrack(url, track, format, logger);
+      // The list says that the platform showed this video, so a "private" or "removed" from the
+      // track run is about the track, or a stray stderr line: the list is still the useful answer.
+      // ponytail: a list from the cache can be as old as the metadata TTL. If the video became
+      // private after that, the caller gets the list and learns the fact from its next call, as
+      // before #117. Tell a cached list from a fresh one here if that second call shows in logs.
+      const content = await downloadTrack(url, track, format, logger).catch((err: unknown) => {
+        if (err instanceof YtDlpError && VIDEO_GONE_REASONS.has(err.reason)) return null;
+        throw err;
+      });
       if (content && content.trim().length > 0) {
         return { videoId, ...track, subtitlesContent: content, source: platform };
       }
@@ -506,7 +527,7 @@ async function downloadWithAutoDiscover(
   const canTranscribe = whisperConfig.mode !== 'off' && !(onlyType && platform !== 'youtube');
   // The track list in hand has the length, so a longer video gets its answer without the audio
   // run (#88). This answer also comes during a hold, because it sends nothing to the platform.
-  if (canTranscribe && !overWhisperCeiling(available.duration)) {
+  if (canTranscribe && !overWhisperCeiling(available.duration, url)) {
     // A hold skips speech-to-text as well (ADR 002).
     assertSubtitlesNotRateLimited(url);
     logger?.info('Trying Whisper fallback for auto-discovery');
@@ -525,7 +546,7 @@ async function downloadWithAutoDiscover(
         const payload = JSON.stringify(heard(text));
         const ttl = getCacheConfig().ttlSubtitlesSeconds;
         for (const key of whisperKeys) void set(key, payload, ttl);
-      });
+      }, ignoreLateFailure);
     } else if (outcome.content?.trim()) {
       return heard(outcome.content);
     }
@@ -654,6 +675,12 @@ async function loadAvailableSubtitles(
  * loser has to be cleaned up: an uncleared WHISPER_TIMEOUT timer holds its callback — and
  * the event loop — for the full ten minutes after the job already answered.
  */
+/**
+ * For a speech-to-text job that the caller stopped waiting for. Since #104 the audio run throws
+ * on a platform failure, and that run already wrote the log line.
+ */
+const ignoreLateFailure = (): void => {};
+
 async function raceWhisperJob<T>(
   job: Promise<T>,
   timeoutMs: number
@@ -674,11 +701,12 @@ async function raceWhisperJob<T>(
  * a known length over the ceiling, yt-dlp reads the page, skips the download and exits 0 with no
  * file. From 2026-10-23 to 2026-10-29, 247 of 638 audio runs ended this way (#88). This is the
  * same test. Change both together. An unknown length is not over the ceiling: the run measures
- * the audio.
+ * the audio. A length that an earlier audio run measured over the ceiling counts as known (#107).
  */
-function overWhisperCeiling(duration: number | undefined): boolean {
+function overWhisperCeiling(duration: number | undefined, url: string): boolean {
   const ceiling = whisperMaxDurationSeconds();
-  return ceiling > 0 && typeof duration === 'number' && duration > ceiling;
+  const length = duration ?? measuredAudioSeconds(url);
+  return ceiling > 0 && typeof length === 'number' && length > ceiling;
 }
 
 async function throwNoSubtitlesError(opts: {
@@ -708,7 +736,7 @@ async function throwNoSubtitlesError(opts: {
       if (err instanceof YtDlpError) throw err;
       return undefined;
     }));
-  const tooLong = opts.canTranscribe && overWhisperCeiling(available?.duration);
+  const tooLong = opts.canTranscribe && overWhisperCeiling(available?.duration, opts.url);
   const whisperTried = opts.canTranscribe && !tooLong;
   if (whisperTried) recordSubtitlesFailure('no_subtitles');
 
@@ -904,7 +932,7 @@ async function handleExplicitRequestFlow(
     canTranscribe && whisperMaxDurationSeconds() > 0
       ? await peekCachedAvail(url, logger)
       : undefined;
-  if (canTranscribe && !overWhisperCeiling(cachedList?.duration)) {
+  if (canTranscribe && !overWhisperCeiling(cachedList?.duration, url)) {
     logger?.info({ lang: sanitizedLang }, 'Trying Whisper fallback');
     const job = startOrReuseWhisperJob(url, sanitizedLang, 'srt', logger);
     const outcome = await raceWhisperJob(job, whisperConfig.timeout);
@@ -924,7 +952,7 @@ async function handleExplicitRequestFlow(
           source: 'whisper',
         };
         await set(cacheKey, JSON.stringify(whisperResult), cacheConfig.ttlSubtitlesSeconds);
-      });
+      }, ignoreLateFailure);
     } else if (outcome.content) {
       subtitlesContent = outcome.content;
       source = 'whisper';

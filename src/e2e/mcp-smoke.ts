@@ -1,16 +1,19 @@
-import { spawn } from 'node:child_process';
-import { createInterface } from 'node:readline';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 
+import { Client } from '@modelcontextprotocol/client';
+import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
+
 import { parseIntFromString } from '../env.js';
 import {
   buildDockerImage,
+  checkRunsAsUid1000,
   getDockerBuildContext,
   getDockerfileRelativePath,
   getShouldBuildDockerImages,
   runCommand,
+  runCommandWithStdin,
 } from './docker-utils.js';
 import { getEnvVar, isFlagSet } from './smoke-env.js';
 
@@ -39,6 +42,8 @@ const EXPECTED_TOOLS = [
   'get_video_frame',
   'get_playlist_transcripts',
   'search_videos',
+  // App only: ChatGPT desktop opens a local .srt or .vtt file in it (#76).
+  'open_subtitle_file',
 ];
 
 export function buildMcpImageRef(): string {
@@ -49,79 +54,6 @@ export function buildMcpImageRef(): string {
   const imageName = getEnvVar('DOCKER_MCP_IMAGE', DEFAULT_MCP_IMAGE_NAME);
   const imageTag = getEnvVar('TAG', 'latest');
   return `${imageName}:${imageTag}`;
-}
-
-function runCommandWithStdin(
-  command: string,
-  args: string[],
-  stdinInput: string,
-  timeoutMs: number
-): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const child = spawn(command, args, {
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
-
-    let resolved = false;
-    const timeout = setTimeout(() => {
-      if (resolved) return;
-      resolved = true;
-      child.kill('SIGKILL');
-      reject(new Error(`Command timed out after ${timeoutMs}ms`));
-    }, timeoutMs);
-
-    const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
-    rl.on('line', (line: string) => {
-      if (resolved) return;
-      const trimmed = line.trim();
-      if (trimmed.length === 0) return;
-      try {
-        const parsed = JSON.parse(trimmed) as unknown;
-        if (
-          typeof parsed === 'object' &&
-          parsed !== null &&
-          ('result' in parsed || 'error' in parsed)
-        ) {
-          resolved = true;
-          clearTimeout(timeout);
-          child.kill();
-          resolve(trimmed);
-        }
-      } catch {
-        // Not JSON or not a response; skip
-      }
-    });
-
-    rl.on('close', () => {
-      if (!resolved) {
-        resolved = true;
-        clearTimeout(timeout);
-        reject(new Error('No JSON-RPC response line received from MCP stdio'));
-      }
-    });
-
-    child.on('error', (err) => {
-      if (!resolved) {
-        resolved = true;
-        clearTimeout(timeout);
-        reject(err);
-      }
-    });
-
-    child.stderr?.on('data', (data: Buffer | string) => {
-      process.stderr.write(data);
-    });
-
-    child.stdin?.write(stdinInput, (err: Error | null | undefined) => {
-      if (err && !resolved) {
-        resolved = true;
-        clearTimeout(timeout);
-        reject(err);
-        return;
-      }
-      child.stdin?.end();
-    });
-  });
 }
 
 async function waitForMcpReady(baseUrl: string, timeoutMs: number): Promise<void> {
@@ -284,6 +216,49 @@ async function checkMcpToolsList(baseUrl: string): Promise<void> {
   console.log(`[smoke] MCP tools/list OK (${tools.length} tools)`);
 }
 
+/** A 2026-07-28 client starts with this probe (#85). The 2025 steps above stay as they are. */
+async function checkMcpDiscover(baseUrl: string): Promise<void> {
+  const fetchImpl: any = (globalThis as any).fetch;
+  const response = await fetchImpl(`${baseUrl}/mcp`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      Accept: 'application/json, text/event-stream',
+      'MCP-Protocol-Version': '2026-07-28',
+      'Mcp-Method': 'server/discover',
+      ...getMcpAuthHeaders(),
+    },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'server/discover',
+      params: {
+        _meta: {
+          'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+          'io.modelcontextprotocol/clientCapabilities': {},
+          'io.modelcontextprotocol/clientInfo': { name: 'mcp-smoke', version: '1.0.0' },
+        },
+      },
+    }),
+  });
+
+  if (!response.ok) {
+    const text = await response.text();
+    throw new Error(`MCP server/discover failed with HTTP ${response.status}: ${text}`);
+  }
+
+  const data = await readMcpBody(response, 'server/discover');
+  const versions = (data as { result?: { supportedVersions?: unknown } }).result?.supportedVersions;
+  if (!Array.isArray(versions) || !versions.includes('2026-07-28')) {
+    throw new Error(
+      `MCP server/discover does not offer 2026-07-28: ${JSON.stringify(data).slice(0, 300)}`
+    );
+  }
+
+  // eslint-disable-next-line no-console
+  console.log(`[smoke] MCP server/discover OK (${versions.join(', ')})`);
+}
+
 async function checkMcpStreamableGetTranscript(baseUrl: string): Promise<void> {
   const fetchImpl: any = (globalThis as any).fetch;
   if (!fetchImpl) {
@@ -427,19 +402,12 @@ async function checkMcpStdio(imageRef: string): Promise<void> {
   const timeoutMs = 15000;
 
   // The image defaults to HTTP, so stdio has to be requested explicitly.
-  const line = await runCommandWithStdin(
+  const data = await runCommandWithStdin(
     'docker',
     ['run', '--rm', '-i', imageRef, 'npm', 'run', 'start:mcp'],
     inputLine,
     timeoutMs
   );
-
-  let data: unknown;
-  try {
-    data = JSON.parse(line) as unknown;
-  } catch {
-    throw new Error(`MCP stdio response is not valid JSON: ${line.slice(0, 200)}`);
-  }
 
   if (typeof data !== 'object' || data === null) {
     throw new Error(`MCP stdio response is not an object: ${JSON.stringify(data)}`);
@@ -456,7 +424,36 @@ async function checkMcpStdio(imageRef: string): Promise<void> {
   }
 
   // eslint-disable-next-line no-console
-  console.log('[smoke] MCP stdio OK (initialize response valid)');
+  console.log('[smoke] MCP stdio OK (the first stdout line is the initialize response)');
+}
+
+/** A client that speaks both eras over stdio gets 2026-07-28 from the image (#86). */
+async function checkMcpStdioModern(imageRef: string): Promise<void> {
+  const client = new Client(
+    { name: 'transcriptor-smoke', version: '1.0.0' },
+    { versionNegotiation: { mode: 'auto' } }
+  );
+  // The SDK probes on a short-lived second container, then starts this one.
+  const transport = new StdioClientTransport({
+    command: 'docker',
+    args: ['run', '--rm', '-i', imageRef, 'npm', 'run', '--silent', 'start:mcp'],
+    stderr: 'ignore',
+  });
+  try {
+    await client.connect(transport);
+    const version = client.getNegotiatedProtocolVersion();
+    if (version !== '2026-07-28') {
+      throw new Error(`MCP stdio auto client negotiated ${String(version)}, not 2026-07-28`);
+    }
+    const { tools } = await client.listTools();
+    if (tools.length === 0) throw new Error('MCP stdio 2026-07-28 tools/list is empty');
+  } finally {
+    // An error of close() must not hide the error of connect().
+    await client.close().catch(() => {});
+  }
+
+  // eslint-disable-next-line no-console
+  console.log('[smoke] MCP stdio OK (an auto client negotiated 2026-07-28)');
 }
 
 /**
@@ -475,6 +472,8 @@ export async function runMcpSmokeTest(mcpImage: string): Promise<void> {
   const mcpBaseUrl = getEnvVar('SMOKE_MCP_URL', `http://127.0.0.1:${mcpPort}`);
   const mcpContainerName =
     getEnvVar('SMOKE_MCP_CONTAINER_NAME', 'transcriptor-mcp-smoke') + `-${Date.now()}`;
+
+  await checkRunsAsUid1000('docker', ['run', '--rm', mcpImage, 'id', '-u']);
 
   // eslint-disable-next-line no-console
   console.log(
@@ -508,9 +507,11 @@ export async function runMcpSmokeTest(mcpImage: string): Promise<void> {
     await waitForMcpReady(mcpBaseUrl, 60000);
     await checkMcpStreamable(mcpBaseUrl);
     await checkMcpToolsList(mcpBaseUrl);
+    await checkMcpDiscover(mcpBaseUrl);
     if (!isFlagSet('SMOKE_SKIP_TRANSCRIPT')) await checkMcpStreamableGetTranscript(mcpBaseUrl);
     await checkMcpGetRejected(mcpBaseUrl);
     await checkMcpStdio(mcpImage);
+    await checkMcpStdioModern(mcpImage);
   } finally {
     // eslint-disable-next-line no-console
     console.log(`[smoke] Stopping MCP container ${mcpContainerName}`);

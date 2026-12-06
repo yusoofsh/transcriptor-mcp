@@ -33,8 +33,25 @@ jest.mock('@sentry/node', () => ({
   captureException: jest.fn(),
 }));
 
+// One test makes the legacy route's handler construction fail. The modern bridge builds its
+// own handler at app build, with `legacy: 'reject'`, so that call passes through.
+let mockFailLegacyHandler = false;
+const mockPathError = "ENOENT: no such file or directory, open '/app/CHANGELOG.md'";
+jest.mock('@modelcontextprotocol/server', () => {
+  const actual = jest.requireActual<typeof import('@modelcontextprotocol/server')>(
+    '@modelcontextprotocol/server'
+  );
+  return {
+    ...actual,
+    createMcpHandler: (...args: Parameters<typeof actual.createMcpHandler>) => {
+      const options = args[1] as { legacy?: string } | undefined;
+      if (mockFailLegacyHandler && !options?.legacy) throw new Error(mockPathError);
+      return actual.createMcpHandler(...args);
+    },
+  };
+});
+
 import { execFile } from 'node:child_process';
-import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import * as Sentry from '@sentry/node';
 import type { FastifyBaseLogger } from 'fastify';
 import pino from 'pino';
@@ -331,6 +348,7 @@ describe('unplanned errors', () => {
   }
 
   afterEach(() => {
+    mockFailLegacyHandler = false;
     jest.restoreAllMocks();
     jest.clearAllMocks();
   });
@@ -356,9 +374,7 @@ describe('unplanned errors', () => {
   });
 
   it('answers a failed transport with the generic text, not its message', async () => {
-    jest
-      .spyOn(StreamableHTTPServerTransport.prototype, 'handleRequest')
-      .mockRejectedValue(new Error(PATH_ERROR));
+    mockFailLegacyHandler = true;
     const { local, lines } = appWithLogLines();
 
     const response = await local.inject({

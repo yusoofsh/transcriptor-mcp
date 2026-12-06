@@ -41,11 +41,14 @@ export function createModernHandler(events?: EventHub, logger?: FastifyBaseLogge
         { name: 'transcriptor-mcp', version },
         {
           capabilities: {
-            extensions: { 'io.modelcontextprotocol/skills': {} },
-            tools: {},
-            resources: {},
-            prompts: {},
-            ...(events ? { events: {} } : {}),
+            tools: { listChanged: false },
+            resources: { listChanged: false },
+            prompts: { listChanged: false },
+            extensions: {
+              'io.modelcontextprotocol/ui': {},
+              'io.modelcontextprotocol/skills': {},
+              ...(events ? { events: {} } : {}),
+            },
           },
         }
       );

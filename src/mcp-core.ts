@@ -4,15 +4,19 @@ import {
   registerAppTool,
   RESOURCE_MIME_TYPE,
 } from '@modelcontextprotocol/ext-apps/server';
-import { McpServer, ResourceTemplate } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { createHash } from 'node:crypto';
+import {
+  McpServer,
+  ProtocolError,
+  ProtocolErrorCode,
+  ResourceTemplate,
+  type ServerContext,
+} from '@modelcontextprotocol/server';
+import { createHash, createHmac } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-// IMPORTANT: use Zod v3 schemas for MCP JSON Schema compatibility.
-// Some MCP clients (e.g. n8n) are strict about JSON Schema shapes and can fail
-// on Zod v4 JSON schema output ($ref-heavy / missing "type" in some branches).
-// The MCP SDK already supports Zod v3 via `zod/v3` + `zod-to-json-schema`.
-import { z } from 'zod/v3';
+// zod v4 (ADR 010). tools/list shows the JSON Schema that the SDK makes from these schemas, and
+// src/mcp-tools-contract.json pins it. The objects are not strict: an unknown key is dropped.
+import { z } from 'zod';
 import type { FastifyBaseLogger } from 'fastify';
 import pino from 'pino';
 import * as Sentry from '@sentry/node';
@@ -52,7 +56,12 @@ import {
   FRAME_MIN_WIDTH,
   FRAME_MAX_WIDTH,
 } from './validation.js';
-import { recordMcpRequestDuration, recordMcpToolCall, recordMcpToolError } from './metrics.js';
+import {
+  primeMcpToolCalls,
+  recordMcpRequestDuration,
+  recordMcpToolCall,
+  recordMcpToolError,
+} from './metrics.js';
 import { version } from './version.js';
 
 const TOOL_GET_TRANSCRIPT = 'get_transcript';
@@ -63,11 +72,33 @@ const TOOL_GET_VIDEO_CHAPTERS = 'get_video_chapters';
 const TOOL_GET_VIDEO_FRAME = 'get_video_frame';
 const TOOL_GET_PLAYLIST_TRANSCRIPTS = 'get_playlist_transcripts';
 const TOOL_SEARCH_VIDEOS = 'search_videos';
+const TOOL_OPEN_SUBTITLE_FILE = 'open_subtitle_file';
+
+// At import, so both source series of every tool are in the first scrape (#115).
+primeMcpToolCalls([
+  TOOL_GET_TRANSCRIPT,
+  TOOL_GET_RAW_SUBTITLES,
+  TOOL_GET_AVAILABLE_SUBTITLES,
+  TOOL_GET_VIDEO_INFO,
+  TOOL_GET_VIDEO_CHAPTERS,
+  TOOL_GET_VIDEO_FRAME,
+  TOOL_GET_PLAYLIST_TRANSCRIPTS,
+  TOOL_SEARCH_VIDEOS,
+  TOOL_OPEN_SUBTITLE_FILE,
+]);
 
 const SEARCH_UI_URI = 'ui://search-videos/app.html';
 const TRANSCRIPT_UI_URI = 'ui://get-transcript/app.html';
 const VIDEO_INFO_UI_URI = 'ui://get-video-info/app.html';
 const VIDEO_FRAME_UI_URI = 'ui://get-video-frame/app.html';
+const SUBTITLE_FILE_UI_URI = 'ui://open-subtitle-file/app.html';
+
+/** A subtitle sheet: the icon that ChatGPT shows for open_subtitle_file. Inline, so no host. */
+const SUBTITLE_FILE_ICON = `data:image/svg+xml;base64,${Buffer.from(
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#2563eb" ' +
+    'stroke-width="2" stroke-linecap="round"><rect x="3" y="5" width="18" height="14" rx="2"/>' +
+    '<path d="M7 11h4M13 11h4M7 15h6M15 15h2"/></svg>'
+).toString('base64')}`;
 
 /**
  * Where yt-dlp's `thumbnail` URLs point, so the widgets may show them. Surveyed on
@@ -122,7 +153,7 @@ async function readCachedUiHtml(filename: string): Promise<string> {
   return html;
 }
 
-function createDefaultLogger(): FastifyBaseLogger {
+export function createDefaultLogger(): FastifyBaseLogger {
   // MCP stdio uses stdout for JSON-RPC; pino must write to stderr (see mcp-proxy logs).
   return pino(
     { level: process.env.LOG_LEVEL || 'info' },
@@ -327,12 +358,15 @@ const playlistTranscriptsInputSchema = z.object({
     .string()
     .optional()
     .describe('yt-dlp -I spec: "1:5", "1,3,7", "-1" for last, "1:10:2" for every 2nd'),
+  // Each video costs one caption request from the quota of the server's IP, and a limit there
+  // stops captions for every caller (ADR 002, #132).
   maxItems: z
     .number()
     .int()
     .min(1)
-    .optional()
-    .describe('Max number of videos to fetch (yt-dlp --max-downloads)'),
+    .max(20)
+    .default(10)
+    .describe('Max number of videos to fetch: 1 to 20 (default 10)'),
 });
 
 const playlistTranscriptsOutputSchema = z.object({
@@ -384,7 +418,7 @@ const searchVideosOutputSchema = z.object({
 type TextContent = { type: 'text'; text: string };
 type ImageContent = { type: 'image'; data: string; mimeType: string };
 type ToolContent = TextContent | ImageContent;
-type ToolSuccessResult = { content: ToolContent[]; structuredContent: Record<string, unknown> };
+type ToolSuccessResult = { content: ToolContent[]; structuredContent?: Record<string, unknown> };
 type ToolErrorResult = { content: TextContent[]; isError: true };
 type ToolResult = ToolSuccessResult | ToolErrorResult;
 
@@ -428,14 +462,37 @@ function trackHint(details?: NotFoundDetails): string {
   return ` Available tracks — official: ${show(official, 'official')}; auto: ${show(auto, 'auto')}.`;
 }
 
-/** What a tool was called with, as far as the per-call log line needs it. */
+/**
+ * What a tool was called with, as far as the per-call log line needs it. `ctx.http.req` is the
+ * HTTP request, and over stdio it is not there. The SDK aborts `ctx.mcpReq.signal` when the
+ * transport of the request closes.
+ */
 type ToolCall = {
   args: Record<string, unknown>;
-  extra: { _meta?: Record<string, unknown> };
+  ctx: ServerContext;
 };
+
+/**
+ * The id under which Sentry counts the user of a tool call (#118, ADR 008). Behind the hosted
+ * gateway, `x-mcpal-user-id` names the signed-in user. Sentry gets 16 hex characters of an
+ * HMAC of it, not the id itself. Without SENTRY_USER_HASH_SECRET there is no id. Only the
+ * gateway reaches the HTTP listener, so the server trusts the header, as with `x-request-id`.
+ */
+function sentryUserId({ ctx }: ToolCall): string | undefined {
+  const secret = process.env.SENTRY_USER_HASH_SECRET;
+  const header = ctx.http?.req?.headers.get('x-mcpal-user-id');
+  // Headers.get joins a repeated header with ", ". SDK 1.x gave an array, which got no id.
+  if (!secret || !header || header.includes(',')) return undefined;
+  return createHmac('sha256', secret).update(header).digest('hex').slice(0, 16);
+}
 
 /** Widgets mark their own tool calls with this `_meta` key (see ui/shared/widgetCall.ts). */
 const WIDGET_SOURCE_META_KEY = 'transcriptor/source';
+
+/** The `source` of the log line and of `mcp_tool_calls_total`: two values only. */
+function toolCallSource(ctx: ServerContext): 'widget' | 'model' {
+  return ctx.mcpReq._meta?.[WIDGET_SOURCE_META_KEY] === 'widget' ? 'widget' : 'model';
+}
 
 /** For an input that is neither a URL nor an id: the host it would have, or `invalid`. */
 function hostOfSchemeless(input: string): string {
@@ -451,7 +508,7 @@ function hostOfSchemeless(input: string): string {
  * Fields of the one log line per tool call. No URL: `addr` is the hash the
  * analytics collector also derives from yt-dlp command lines.
  */
-function toolCallLogFields({ args, extra }: ToolCall) {
+function toolCallLogFields({ args, ctx }: ToolCall) {
   const input = typeof args.url === 'string' ? args.url.trim() : '';
   const resolved = input ? normalizeVideoInput(input) : null;
   const url = input ? (resolved ?? input) : '';
@@ -473,7 +530,7 @@ function toolCallLogFields({ args, extra }: ToolCall) {
     explicit: args.type !== undefined || args.lang !== undefined,
     addr: url ? createHash('sha256').update(url).digest('hex').slice(0, 12) : undefined,
     vid: videoId ? createHash('sha256').update(videoId).digest('hex').slice(0, 12) : undefined,
-    source: extra._meta?.[WIDGET_SOURCE_META_KEY] === 'widget' ? 'widget' : 'model',
+    source: toolCallSource(ctx),
   };
 }
 
@@ -496,17 +553,25 @@ function errorText(err: unknown, log: FastifyBaseLogger, where: Record<string, s
   return err instanceof YtDlpError ? err.message : UNEXPECTED_ERROR_MESSAGE;
 }
 
-/** The SDK answers a failed resource read with the thrown message, so it gets the tools' rule. */
+/**
+ * The SDK answers a failed resource read with the thrown message, so it gets the tools' rule.
+ * A cause that the REST API answers with 4xx means that the resource does not exist, and
+ * MCP 2026-07-28 wants -32602 for it (#84). Any other cause stays -32603.
+ */
 function withResourceErrorHandling<A extends unknown[], R>(
   log: FastifyBaseLogger,
   resource: string,
-  read: (...args: A) => Promise<R>
-): (...args: A) => Promise<R> {
-  return async (...args) => {
+  read: (uri: URL, ...args: A) => Promise<R>
+): (uri: URL, ...args: A) => Promise<R> {
+  return async (uri, ...args) => {
     try {
-      return await read(...args);
+      return await read(uri, ...args);
     } catch (err) {
-      throw new Error(errorText(err, log, { resource }));
+      const text = errorText(err, log, { resource });
+      if (err instanceof HttpError && err.statusCode < 500) {
+        throw new ProtocolError(ProtocolErrorCode.InvalidParams, text, { uri: uri.href });
+      }
+      throw new Error(text);
     }
   };
 }
@@ -518,7 +583,7 @@ async function withToolErrorHandling(
   fn: () => Promise<ToolSuccessResult>
 ): Promise<ToolResult> {
   const start = performance.now();
-  recordMcpToolCall(toolName);
+  recordMcpToolCall(toolName, toolCallSource(call.ctx));
   let reason: string | undefined;
   let answer: NoSubtitlesAnswer | undefined;
   try {
@@ -546,6 +611,40 @@ async function withToolErrorHandling(
     };
     if (outcome === 'ok') log.info(line, 'MCP tool call');
     else log.warn(line, 'MCP tool call');
+    // Sentry counts users from these logs (#118). The user id goes on this log only. On the
+    // request scope it also reaches error events, whose breadcrumbs hold the requested
+    // addresses, and the Release Health session of the whole process. The log holds no
+    // address and no video id, only the hashed video key of the stdout line (#189): with it,
+    // Sentry shows the calls of one user on one video, and a row joins its stdout row. It also
+    // starts its own trace: with the trace id of the call, Sentry links it to the error event
+    // and the trace of that call.
+    const userId = sentryUserId(call);
+    if (userId) {
+      // A closed transport means that the caller never got the answer: a proxy cut the call,
+      // or the client left. The call keeps its own reason: a slow call that the edge cut and
+      // that then timed out is still a timeout.
+      const cancelled = call.ctx.mcpReq.signal.aborted;
+      // The video key of the stdout line. A call without a video id, such as a playlist or a
+      // video on another platform, gets the address hash, so every call with an address has a
+      // key. Both are 12 hex characters of a sha256. An input that names no supported
+      // platform is not a video, so it gets no key.
+      const vid = line.vid ?? (line.platform !== 'unknown' ? line.addr : undefined);
+      Sentry.startNewTrace(() =>
+        Sentry.logger.info('MCP tool call', {
+          'user.id': userId,
+          tool: line.tool,
+          outcome: reason || cancelled ? 'error' : 'ok',
+          source: line.source,
+          explicit: line.explicit,
+          // Sentry sends an undefined attribute as an empty string, so these keys stay out.
+          ...(reason ? { reason } : {}),
+          ...(cancelled ? { cancelled: true } : {}),
+          ...(answer ? { answer } : {}),
+          ...(line.platform ? { platform: line.platform } : {}),
+          ...(vid ? { vid } : {}),
+        })
+      );
+    }
   }
 }
 
@@ -555,10 +654,25 @@ export type CreateMcpServerOptions = {
 
 export function createMcpServer(opts?: CreateMcpServerOptions) {
   const log = opts?.logger ?? createDefaultLogger();
-  const server = new McpServer({
-    name: 'transcriptor-mcp',
-    version,
-  });
+  // ponytail: maxToolInputElements is not set (GHSA-46jr-4wx8-v453, #130). No tool input has an
+  // array or a record, and Fastify refuses a body over 1 MiB. On 2026-11-27, a 1 MiB call used at
+  // most 37 MB of heap for 86 ms, with or without the option. If a tool input gets an array or a
+  // record, set the option just above the largest input that the tool needs.
+  const server = new McpServer(
+    { name: 'transcriptor-mcp', version },
+    {
+      capabilities: {
+        // The lists never change while the server runs. With listChanged true, a 2026-07-28
+        // client may hold a subscriptions/listen stream open, and SDK 2.4.0 sets no time
+        // limit on it (typescript-sdk#2873).
+        tools: { listChanged: false },
+        resources: { listChanged: false },
+        prompts: { listChanged: false },
+        // The 4 widget tools are MCP Apps.
+        extensions: { 'io.modelcontextprotocol/ui': {} },
+      },
+    }
+  );
   registerWorkflowResources(server);
 
   /**
@@ -588,8 +702,8 @@ export function createMcpServer(opts?: CreateMcpServerOptions) {
         'openai/toolInvocation/invoked': 'Transcript ready',
       },
     },
-    async (args: z.infer<typeof subtitleInputSchema>, extra) =>
-      withToolErrorHandling(TOOL_GET_TRANSCRIPT, log, { args, extra }, async () => {
+    async (args: z.infer<typeof subtitleInputSchema>, ctx) =>
+      withToolErrorHandling(TOOL_GET_TRANSCRIPT, log, { args, ctx }, async () => {
         const resolved = resolveSubtitleArgs(args);
         const result = await validateAndDownloadSubtitles(
           {
@@ -645,8 +759,8 @@ export function createMcpServer(opts?: CreateMcpServerOptions) {
         destructiveHint: false,
       },
     },
-    async (args, extra) =>
-      withToolErrorHandling(TOOL_GET_RAW_SUBTITLES, log, { args, extra }, async () => {
+    async (args, ctx) =>
+      withToolErrorHandling(TOOL_GET_RAW_SUBTITLES, log, { args, ctx }, async () => {
         const resolved = resolveSubtitleArgs(args);
         const result = await validateAndDownloadSubtitles(
           {
@@ -701,8 +815,8 @@ export function createMcpServer(opts?: CreateMcpServerOptions) {
         destructiveHint: false,
       },
     },
-    async (args, extra) =>
-      withToolErrorHandling(TOOL_GET_AVAILABLE_SUBTITLES, log, { args, extra }, async () => {
+    async (args, ctx) =>
+      withToolErrorHandling(TOOL_GET_AVAILABLE_SUBTITLES, log, { args, ctx }, async () => {
         const url = requireVideoUrl(args.url);
         const result = await validateAndFetchAvailableSubtitles({ url }, log);
         const text = [
@@ -747,8 +861,8 @@ export function createMcpServer(opts?: CreateMcpServerOptions) {
         'openai/toolInvocation/invoked': 'Video info ready',
       },
     },
-    async (args: z.infer<typeof baseInputSchema>, extra) =>
-      withToolErrorHandling(TOOL_GET_VIDEO_INFO, log, { args, extra }, async () => {
+    async (args: z.infer<typeof baseInputSchema>, ctx) =>
+      withToolErrorHandling(TOOL_GET_VIDEO_INFO, log, { args, ctx }, async () => {
         const url = requireVideoUrl(args.url);
         const { videoId, info } = await validateAndFetchVideoInfo({ url }, log);
         const textLines = [
@@ -808,8 +922,8 @@ export function createMcpServer(opts?: CreateMcpServerOptions) {
         destructiveHint: false,
       },
     },
-    async (args, extra) =>
-      withToolErrorHandling(TOOL_GET_VIDEO_CHAPTERS, log, { args, extra }, async () => {
+    async (args, ctx) =>
+      withToolErrorHandling(TOOL_GET_VIDEO_CHAPTERS, log, { args, ctx }, async () => {
         const url = requireVideoUrl(args.url);
         const result = await validateAndFetchVideoChapters({ url }, log);
         const chapters = result.chapters ?? [];
@@ -857,8 +971,8 @@ export function createMcpServer(opts?: CreateMcpServerOptions) {
         'openai/toolInvocation/invoked': 'Frame captured',
       },
     },
-    async (args: z.infer<typeof videoFrameInputSchema>, extra) =>
-      withToolErrorHandling(TOOL_GET_VIDEO_FRAME, log, { args, extra }, async () => {
+    async (args: z.infer<typeof videoFrameInputSchema>, ctx) =>
+      withToolErrorHandling(TOOL_GET_VIDEO_FRAME, log, { args, ctx }, async () => {
         const result = await validateAndCaptureVideoFrame(
           {
             url: args.url,
@@ -910,8 +1024,8 @@ export function createMcpServer(opts?: CreateMcpServerOptions) {
         destructiveHint: false,
       },
     },
-    async (args, extra) =>
-      withToolErrorHandling(TOOL_GET_PLAYLIST_TRANSCRIPTS, log, { args, extra }, async () => {
+    async (args, ctx) =>
+      withToolErrorHandling(TOOL_GET_PLAYLIST_TRANSCRIPTS, log, { args, ctx }, async () => {
         const url = normalizeVideoInput(args.url);
         if (!url) {
           throw new ValidationError(
@@ -995,8 +1109,8 @@ export function createMcpServer(opts?: CreateMcpServerOptions) {
         'openai/toolInvocation/invoked': 'Videos found',
       },
     },
-    async (args: z.infer<typeof searchInputSchema>, extra) =>
-      withToolErrorHandling(TOOL_SEARCH_VIDEOS, log, { args, extra }, async () => {
+    async (args: z.infer<typeof searchInputSchema>, ctx) =>
+      withToolErrorHandling(TOOL_SEARCH_VIDEOS, log, { args, ctx }, async () => {
         const query = typeof args.query === 'string' ? args.query.trim() : '';
         if (!query) {
           throw new ValidationError('Query is required for search.');
@@ -1054,6 +1168,48 @@ export function createMcpServer(opts?: CreateMcpServerOptions) {
   const promptUrlArgsSchema = {
     url: z.string().min(1).describe('Video URL or YouTube video ID'),
   };
+
+  /**
+   * The viewer for a local .srt or .vtt file in the ChatGPT desktop app (#76). The host calls
+   * this tool when the user opens such a file, and the widget reads the file from the host with
+   * resources/read on `file.resourceUri`. ChatGPT answers that read itself, so the file never
+   * reaches this server. Only the widget calls the tool: the model gets nothing from it.
+   */
+  registerAppTool(
+    server,
+    TOOL_OPEN_SUBTITLE_FILE,
+    {
+      title: 'Open subtitle file',
+      description:
+        'Show a local .srt or .vtt file as timed, searchable subtitles. The ChatGPT desktop app calls this when the user opens such a file. Do not call it yourself: to get subtitles of a video, use get_raw_subtitles.',
+      inputSchema: {
+        file: z.object({
+          name: z.string().min(1),
+          resourceUri: z.string().min(1),
+        }),
+      },
+      annotations: {
+        readOnlyHint: true,
+        idempotentHint: true,
+        openWorldHint: false,
+        destructiveHint: false,
+      },
+      // The ext-apps 2.0.4 config type has no `icons`, but registerAppTool hands the whole
+      // config to registerTool, which lists it. A spread skips the check for unknown keys.
+      ...{ icons: [{ src: SUBTITLE_FILE_ICON, mimeType: 'image/svg+xml', sizes: ['any'] }] },
+      _meta: {
+        ui: { resourceUri: SUBTITLE_FILE_UI_URI, visibility: ['app'] },
+        'openai/outputTemplate': SUBTITLE_FILE_UI_URI,
+        'openai/ui': { entrypoints: [{ type: 'file', extensions: ['.srt', '.vtt'] }] },
+      },
+    },
+    // The log line reads only url, type and lang, so the file name and URI stay out of it.
+    // ChatGPT sends no widget mark in _meta, so these calls count as source=model.
+    async (args: { file: { name: string; resourceUri: string } }, ctx) =>
+      withToolErrorHandling(TOOL_OPEN_SUBTITLE_FILE, log, { args, ctx }, () =>
+        Promise.resolve({ content: [textContent('Showing the subtitle file.')] })
+      )
+  );
 
   server.registerPrompt(
     'get_transcript_for_video',
@@ -1226,6 +1382,33 @@ export function createMcpServer(opts?: CreateMcpServerOptions) {
             _meta: {
               ...WIDGET_CSP_META,
               'openai/widgetDescription': 'Captured video frame with timestamp controls',
+            },
+          },
+        ],
+      };
+    })
+  );
+
+  registerAppResource(
+    server,
+    'open-subtitle-file-ui',
+    SUBTITLE_FILE_UI_URI,
+    {
+      title: 'Subtitle File UI',
+      description: 'Searchable timed subtitles of a local .srt or .vtt file',
+      mimeType: RESOURCE_MIME_TYPE,
+    },
+    withResourceErrorHandling(log, SUBTITLE_FILE_UI_URI, async () => {
+      const html = await readCachedUiHtml('subtitle-file.html');
+      return {
+        contents: [
+          {
+            uri: SUBTITLE_FILE_UI_URI,
+            mimeType: RESOURCE_MIME_TYPE,
+            text: html,
+            _meta: {
+              ...WIDGET_CSP_META,
+              'openai/widgetDescription': 'Searchable timed subtitles of a local .srt or .vtt file',
             },
           },
         ],

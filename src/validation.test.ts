@@ -54,6 +54,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  jest.useRealTimers();
   jest.restoreAllMocks();
   resetVideoJsonInFlight();
 });
@@ -168,8 +169,6 @@ describe('validation', () => {
         // Facebook
         'https://facebook.com/watch?v=1',
         'https://www.facebook.com/watch?v=1',
-        'https://fb.watch/abc',
-        'https://fb.com/watch?v=1',
         'https://m.facebook.com/watch?v=1',
         // Bilibili
         'https://bilibili.com/video/av1',
@@ -186,7 +185,6 @@ describe('validation', () => {
         // Reddit
         'https://www.reddit.com/r/subreddit/comments/abc123/title/',
         'https://old.reddit.com/r/videos/comments/xyz456/post_title/',
-        'https://v.redd.it/video_id',
       ];
       supportedPlatformUrls.forEach((url) => {
         expect(isValidSupportedUrl(url)).toBe(true);
@@ -196,6 +194,35 @@ describe('validation', () => {
     it('should return true for subdomain of allowed domain', () => {
       expect(isValidSupportedUrl('https://sub.youtube.com/watch?v=id')).toBe(true);
       expect(isValidSupportedUrl('https://api.vimeo.com/videos/123')).toBe(true);
+    });
+
+    it('refuses short links that only the generic extractor opens (ADR 009)', () => {
+      for (const url of [
+        'https://fb.watch/abc',
+        'https://fb.com/watch?v=1',
+        'https://v.redd.it/abc',
+      ]) {
+        expect([url, isValidSupportedUrl(url)]).toEqual([url, false]);
+      }
+    });
+
+    it('refuses Facebook and Reddit share links, which only the generic extractor opens (ADR 009)', () => {
+      for (const url of [
+        'https://www.facebook.com/share/v/1AbCdEf/',
+        'https://www.facebook.com/share/r/1AbCdEf/',
+        'https://m.facebook.com/share/v/1AbCdEf/',
+        'https://www.reddit.com/r/videos/s/AbCdEf',
+        'https://reddit.com/r/videos/s/AbCdEf/',
+      ]) {
+        expect([url, isValidSupportedUrl(url), normalizeVideoInput(url)]).toEqual([
+          url,
+          false,
+          null,
+        ]);
+      }
+      // The full links of the same posts stay valid.
+      expect(isValidSupportedUrl('https://www.facebook.com/reel/123')).toBe(true);
+      expect(isValidSupportedUrl('https://www.reddit.com/r/videos/comments/abc/title/')).toBe(true);
     });
 
     it('should return false for unsupported domains and invalid input', () => {
@@ -223,7 +250,6 @@ describe('validation', () => {
         ['https://twitch.tv/videos/1', 'https://twitch.tv/videos/1'],
         ['https://vimeo.com/123', 'https://vimeo.com/123'],
         ['https://www.facebook.com/watch?v=1', 'https://www.facebook.com/watch?v=1'],
-        ['https://fb.watch/abc', 'https://fb.watch/abc'],
         ['https://bilibili.com/video/av1', 'https://bilibili.com/video/av1'],
         ['https://vk.com/video123', 'https://vk.com/video123'],
         [
@@ -235,7 +261,6 @@ describe('validation', () => {
           'https://www.reddit.com/r/subreddit/comments/abc123/title/',
           'https://www.reddit.com/r/subreddit/comments/abc123/title/',
         ],
-        ['https://v.redd.it/video_id', 'https://v.redd.it/video_id'],
       ];
       platformUrls.forEach(([input, expected]) => {
         expect(normalizeVideoInput(input)).toBe(expected);
@@ -649,6 +674,8 @@ describe('validation', () => {
     });
 
     it('should call cache.set when Whisper finishes after WHISPER_TIMEOUT (explicit lang)', async () => {
+      // The WHISPER_TIMEOUT race runs on fake time, so no real timer paces the test (#145).
+      jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
       jest.spyOn(youtube, 'downloadSubtitles').mockResolvedValue(null);
       jest.spyOn(youtube, 'fetchYtDlpJson').mockResolvedValue({ id: 'dQw4w9WgXcQ' });
       (whisper.getWhisperConfig as jest.Mock).mockReturnValue({ mode: 'local', timeout: 1 });
@@ -665,9 +692,9 @@ describe('validation', () => {
         lang: 'en',
       } as any);
 
-      const rejectsAssert = expect(p).rejects.toThrow(NotFoundError);
-      await new Promise<void>((resolve) => setTimeout(resolve, 15));
-      await rejectsAssert;
+      const rejected = expect(p).rejects.toThrow(NotFoundError);
+      await jest.advanceTimersByTimeAsync(1);
+      await rejected;
 
       lateResolve('1\n00:00:00,000 --> 00:00:01,000\nLate explicit');
       await new Promise<void>((resolve) => setImmediate(resolve));
@@ -682,6 +709,42 @@ describe('validation', () => {
         source: 'whisper',
         lang: 'en',
       });
+    });
+
+    it('leaves no unhandled rejection when the audio download fails after WHISPER_TIMEOUT (#104)', async () => {
+      // The WHISPER_TIMEOUT race runs on fake time, so no real timer paces the test (#145).
+      jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
+      jest.spyOn(youtube, 'downloadSubtitles').mockResolvedValue(null);
+      jest.spyOn(youtube, 'fetchYtDlpJson').mockResolvedValue({ id: 'dQw4w9WgXcQ' });
+      (whisper.getWhisperConfig as jest.Mock).mockReturnValue({ mode: 'local', timeout: 1 });
+      const unhandled = jest.fn();
+      process.on('unhandledRejection', unhandled);
+      try {
+        for (const request of [
+          { url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ', type: 'auto', lang: 'en' },
+          { url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ' },
+        ]) {
+          withTracks([], []);
+          let lateReject!: (e: unknown) => void;
+          (whisperJobs.startOrReuseWhisperJob as jest.Mock).mockReturnValue(
+            new Promise<string | null>((_resolve, reject) => {
+              lateReject = reject;
+            })
+          );
+          const rejected = expect(validateAndDownloadSubtitles(request as any)).rejects.toThrow(
+            NotFoundError
+          );
+          await jest.advanceTimersByTimeAsync(1);
+          await rejected;
+          lateReject(new YtDlpError('timeout'));
+          // Node reports an unhandled rejection when the microtask queue drains, before
+          // the next immediate runs (#145).
+          await new Promise<void>((resolve) => setImmediate(resolve));
+        }
+        expect(unhandled).not.toHaveBeenCalled();
+      } finally {
+        process.off('unhandledRejection', unhandled);
+      }
     });
 
     it('does not write a late speech-to-text answer to the cache when skipCache is set', async () => {
@@ -851,6 +914,30 @@ describe('validation', () => {
       ).rejects.toMatchObject({ name: 'YtDlpError', reason: 'private' });
     });
 
+    // #117: this flow must pass the caption run's verdict through. The run that produces it,
+    // from yt-dlp stderr, is tested in youtube.test.ts ('should throw %s from the caption run').
+    it.each(['private', 'unavailable'] as const)(
+      'should stop after the caption run says %s: no audio run, no info run',
+      async (reason) => {
+        (whisper.getWhisperConfig as jest.Mock).mockReturnValue({
+          mode: 'local',
+          timeout: 600_000,
+        });
+        jest.spyOn(youtube, 'downloadSubtitles').mockRejectedValue(new YtDlpError(reason));
+        const jsonSpy = jest.spyOn(youtube, 'fetchYtDlpJson');
+
+        await expect(
+          validateAndDownloadSubtitles({
+            url: 'https://vimeo.com/123',
+            type: 'auto',
+            lang: 'en',
+          } as any)
+        ).rejects.toMatchObject({ name: 'YtDlpError', reason, statusCode: 404 });
+        expect(whisperJobs.startOrReuseWhisperJob).not.toHaveBeenCalled();
+        expect(jsonSpy).not.toHaveBeenCalled();
+      }
+    );
+
     describe('auto-discover (lang omitted)', () => {
       const youtubeUrl = 'https://www.youtube.com/watch?v=dQw4w9WgXcQ';
 
@@ -940,6 +1027,8 @@ describe('validation', () => {
       });
 
       it('should call cache.set when Whisper finishes after WHISPER_TIMEOUT (auto-discover)', async () => {
+        // The WHISPER_TIMEOUT race runs on fake time, so no real timer paces the test (#145).
+        jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
         jest.spyOn(youtube, 'fetchYtDlpJson').mockResolvedValue({
           id: 'dQw4w9WgXcQ',
           subtitles: {},
@@ -958,9 +1047,9 @@ describe('validation', () => {
         (whisperJobs.startOrReuseWhisperJob as jest.Mock).mockReturnValue(jobPromise);
 
         const p = validateAndDownloadSubtitles({ url: youtubeUrl } as any);
-        const rejectsAssert = expect(p).rejects.toThrow(NotFoundError);
-        await new Promise<void>((resolve) => setTimeout(resolve, 15));
-        await rejectsAssert;
+        const rejected = expect(p).rejects.toThrow(NotFoundError);
+        await jest.advanceTimersByTimeAsync(1);
+        await rejected;
 
         lateResolve('1\n00:00:00,000 --> 00:00:01,000\nLate transcript');
         await new Promise<void>((resolve) => setImmediate(resolve));
@@ -1587,6 +1676,23 @@ describe('the answer when no subtitles came back', () => {
       });
     });
 
+    it('no answer, but the 502 error, when the audio download failed for a platform cause (#104)', async () => {
+      (whisper.getWhisperConfig as jest.Mock).mockReturnValue({ mode: 'local', timeout: 600_000 });
+      (whisperJobs.startOrReuseWhisperJob as jest.Mock).mockImplementation(() =>
+        Promise.reject(new YtDlpError('bot_check'))
+      );
+      withTracks([], []);
+      const auto = await failureOf({ url });
+      expect(auto).toMatchObject({ name: 'YtDlpError', reason: 'bot_check', statusCode: 502 });
+      expect(auto).not.toHaveProperty('answer');
+
+      withTracks(['en'], ['ru']);
+      const named = await failureOf({ url, type: 'official', lang: 'de' });
+      expect(named).toMatchObject({ name: 'YtDlpError', reason: 'bot_check', statusCode: 502 });
+      expect(named).not.toHaveProperty('answer');
+      (whisperJobs.startOrReuseWhisperJob as jest.Mock).mockReset();
+    });
+
     it('answer=unread when the track list could not be read', async () => {
       jest.spyOn(youtube, 'downloadSubtitles').mockResolvedValue(null);
       jest.spyOn(youtube, 'fetchYtDlpJson').mockResolvedValue(null);
@@ -1747,6 +1853,24 @@ describe('an omitted lang means the original language', () => {
   beforeEach(() => {
     (whisperJobs.startOrReuseWhisperJob as jest.Mock).mockResolvedValue(null);
   });
+
+  // The metadata run read the video, so a "gone" verdict from the track run is about the track
+  // or a stray stderr line. The list still lets the caller pick another track (#117 review).
+  it.each(['private', 'unavailable'] as const)(
+    'answers with the list when the track run says %s after the listing worked',
+    async (reason) => {
+      listing(['en'], ['de'], 'en');
+      const download = jest
+        .spyOn(youtube, 'downloadSubtitles')
+        .mockRejectedValue(new YtDlpError(reason));
+
+      const error = await failureOf({ url });
+
+      expect(download).toHaveBeenCalledTimes(1);
+      expect(error).toBeInstanceOf(NotFoundError);
+      expect(error).toMatchObject({ answer: 'list' });
+    }
+  );
 
   /** A cache that keeps what the server stores, as Redis would within the TTL. */
   const memoryCache = (): void => {
@@ -2117,7 +2241,7 @@ describe('an omitted lang means the original language', () => {
       (cacheGet as jest.Mock).mock.calls.filter(([key]) => key === availKey).length;
     /** The caller-text rules of src/errors.test.ts. The text also must not say that speech-to-text ran. */
     const NOT_FOR_CALLERS =
-      /\bGET \/|\bPOST \/|WHISPER_|YT_DLP_|CACHE_|yt-dlp|ffmpeg|Whisper|Redis|speech-to-text/i;
+      /\bGET \/|\bPOST \/|WHISPER_|YT_DLP_|CACHE_|MCP_|yt-dlp|ffmpeg|Whisper|Redis|speech-to-text/i;
     const setCeiling = (seconds: string | undefined): void => {
       if (seconds === undefined) delete process.env.WHISPER_MAX_DURATION_SECONDS;
       else process.env.WHISPER_MAX_DURATION_SECONDS = seconds;
@@ -2408,6 +2532,69 @@ describe('an omitted lang means the original language', () => {
 
     it('still answers stt_failed when the list that the hint loads gives a length under the ceiling', async () => {
       expect(await byNameWithCached(undefined, 300)).toMatchObject({ answer: 'stt_failed' });
+    });
+
+    describe('a length that only the audio run measures (#107)', () => {
+      /** The audio run inside the job measures 700 s, over the 600 s ceiling, and brings no audio. */
+      const measuresTooLong = () =>
+        (whisperJobs.startOrReuseWhisperJob as jest.Mock).mockImplementation((jobUrl: string) => {
+          youtube.noteMeasuredAudioSeconds(jobUrl, 700);
+          return Promise.resolve(null);
+        });
+
+      afterEach(youtube.resetMeasuredAudioSecondsForTests);
+
+      it('answers too_long in auto-discovery when the audio is measured longer', async () => {
+        measuresTooLong();
+        listing([], []);
+        const failuresBefore = await failures();
+
+        const error = await failureOf({ url });
+
+        expect(whisperJobs.startOrReuseWhisperJob).toHaveBeenCalledTimes(1);
+        expect(error).toMatchObject({ name: 'NotFoundError', statusCode: 404, answer: 'too_long' });
+        expect(error.message).toBe(
+          'No subtitles could be downloaded for this video. This server transcribes only videos up to 600 seconds long, and this video is longer. The platform lists no subtitle tracks for this video, so no type or lang will work. Do not repeat the same call.'
+        );
+        expect(await failures()).toBe(failuresBefore);
+      });
+
+      it('answers too_long for a request by name when the audio is measured longer', async () => {
+        measuresTooLong();
+
+        const error = await byNameWithCached(undefined);
+
+        expect(whisperJobs.startOrReuseWhisperJob).toHaveBeenCalledTimes(1);
+        expect(error).toMatchObject({ name: 'NotFoundError', statusCode: 404, answer: 'too_long' });
+        expect(error.message).toBe(
+          'No auto subtitles could be downloaded for language "en". This server transcribes only videos up to 600 seconds long, and this video is longer. Pass a type and lang the video actually has.'
+        );
+      });
+
+      it.each([
+        // Auto-discovery runs speech-to-text only when the video lists no tracks.
+        { flow: 'without lang', request: {}, auto: [] },
+        { flow: 'by name', request: { type: 'auto', lang: 'en' }, auto: ['en'] },
+      ])('starts no second audio run for the same URL ($flow)', async ({ request, auto }) => {
+        measuresTooLong();
+        listing([], auto);
+        jest.spyOn(youtube, 'downloadSubtitles').mockResolvedValue('');
+
+        const first = await failureOf({ url, ...request });
+        const second = await failureOf({ url, ...request });
+
+        expect(whisperJobs.startOrReuseWhisperJob).toHaveBeenCalledTimes(1);
+        expect(first).toMatchObject({ answer: 'too_long' });
+        expect(second).toMatchObject({ answer: 'too_long' });
+        expect(second.message).toBe(first.message);
+      });
+
+      it('still answers stt_failed when the audio run measures nothing', async () => {
+        // An unreadable length (ffprobe failed) records nothing.
+        listing([], []);
+
+        expect(await failureOf({ url })).toMatchObject({ answer: 'stt_failed' });
+      });
     });
   });
 });

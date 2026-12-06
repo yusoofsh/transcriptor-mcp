@@ -1,4 +1,4 @@
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { McpServer } from '@modelcontextprotocol/server';
 import { workflowSkills } from './skills.js';
 import { privateResult } from './core.js';
 export function registerWorkflowResources(server: McpServer) {

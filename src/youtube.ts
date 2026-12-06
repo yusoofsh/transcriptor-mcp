@@ -1,8 +1,8 @@
 import { execFile, type ExecFileException, type ExecFileOptions } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { promisify } from 'node:util';
-import { readFile, stat, unlink, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { readdir, readFile, stat, unlink, writeFile } from 'node:fs/promises';
+import { extname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import type { FastifyBaseLogger } from 'fastify';
 
@@ -10,11 +10,18 @@ import { parseIntEnv } from './env.js';
 import {
   HttpError,
   ServerBusyError,
+  VIDEO_GONE_REASONS,
   YT_DLP_INFRA_REASONS,
   YtDlpError,
   type YtDlpFailureReason,
 } from './errors.js';
-import { primeSubtitleRequests, recordSubtitleRequest, setYtDlpProcessGauges } from './metrics.js';
+import {
+  primeSubtitleRequests,
+  recordCacheHit,
+  recordCacheMiss,
+  recordSubtitleRequest,
+  setYtDlpProcessGauges,
+} from './metrics.js';
 import { extractPlatformFromUrl } from './platform.js';
 import {
   assertSubtitlesNotRateLimited,
@@ -132,10 +139,16 @@ async function execFileAsync(
   }
 }
 
-/** Builds a safe base name for temp files from URL (hash + timestamp). Exported for tests. */
-export function urlToSafeBase(url: string, prefix: string): string {
-  const hash = createHash('sha256').update(url).digest('hex').slice(0, 16);
-  return `${prefix}_${hash}_${Date.now()}`;
+/**
+ * Builds a temp name that no other call can pick. Calls for one video can start in the same
+ * millisecond: get_transcript calls with different languages, or frame calls that wait on one
+ * stream lookup. With a name from the URL and the millisecond, one call could read the file of
+ * another (the wrong language, or the clip of another timestamp) or lose its file to the
+ * cleanup of another. The file lookups match on the start of the name, and an id of fixed
+ * length means that no name is the start of another.
+ */
+function uniqueTempName(prefix: string): string {
+  return `${prefix}_${randomUUID()}`;
 }
 
 function isExecFileException(error: unknown): error is ExecFileException {
@@ -156,19 +169,25 @@ export type ExecFileErrorDetails = {
 
 /**
  * Ordered stderr patterns, first match wins. yt-dlp writes free-form English to
- * stderr, so this is a heuristic: a miss only costs a vaguer message and an
- * `unknown` metric label, never a change of control flow.
+ * stderr, so this is a heuristic. A miss costs a vaguer message and an `unknown`
+ * metric label. A match can end a call: the infra classes, `private` and `unavailable`
+ * stop a transcript call before its fallback (#117). Keep those patterns narrow.
  */
 const YT_DLP_FAILURE_PATTERNS: ReadonlyArray<[YtDlpFailureReason, RegExp]> = [
   ['bot_check', /sign in to confirm you.?re not a bot|confirm you.?re not a bot/i],
   // YouTube says "…This content isn't available, try again later" and names the session
   // throttle; without these the message falls through to `unavailable` and reads as deleted.
+  // Instagram sends an anonymous client that asks too often to its login page (#128).
   [
     'rate_limited',
-    /http error 429|too many requests|rate-limited by youtube|content isn.?t available, try again later/i,
+    /http error 429|too many requests|rate-limited by youtube|content isn.?t available, try again later|exceeded the rate.?limit for accessing posts/i,
   ],
   ['private', /private video|this video is private/i],
-  ['age_restricted', /sign in to confirm your age|age.?restricted|inappropriate for some users/i],
+  // Instagram: "This content isn't available to everyone: It can't be seen by certain audiences."
+  [
+    'age_restricted',
+    /sign in to confirm your age|age.?restricted|inappropriate for some users|isn.?t available to everyone/i,
+  ],
   [
     'geo_blocked',
     /available in your country|geo.?restricted|blocked it in your country|ip address is blocked/i,
@@ -177,9 +196,11 @@ const YT_DLP_FAILURE_PATTERNS: ReadonlyArray<[YtDlpFailureReason, RegExp]> = [
     'extractor',
     /nsig extraction failed|unable to extract|requested format is not available|unable to download (?:webpage|api page)|failed to parse json|unexpected response from webpage/i,
   ],
+  // "This channel does not have a videos tab": a channel URL with no uploads of that kind.
+  // Instagram "There is no video in this post"; TikTok "Video not available, status code <n>" (#128).
   [
     'unavailable',
-    /video (?:is )?unavailable|this video is not available|has been removed|does not exist|no longer available|unsupported url/i,
+    /video (?:is )?unavailable|this video is not available|has been removed|does not exist|no longer available|unsupported url|no suitable extractor|does not have an? \w+ tab|there is no video in this post|video not available, status code \d+/i,
   ],
   // Last on purpose: stderr includes warnings, and this one also appears next to
   // failures with a real cause above (a removed video must stay `unavailable`).
@@ -252,7 +273,7 @@ function rethrowRefusalWarning(data: YtDlpVideoInfo, stderr: string): void {
     .filter((l) => !/no video formats found|requested format is not available/i.test(l))
     .join('\n');
   const reason = classifyYtDlpFailure({ message: '', stderr: own });
-  if (reason === 'private' || reason === 'unavailable' || YT_DLP_INFRA_REASONS.has(reason)) {
+  if (VIDEO_GONE_REASONS.has(reason) || YT_DLP_INFRA_REASONS.has(reason)) {
     throw new YtDlpError(reason);
   }
 }
@@ -445,8 +466,9 @@ async function runYtDlpAndExtractSubtitles(
     return (await readAndReturnSubtitleIfValid(subtitleFile)) ?? '';
   } catch (error: unknown) {
     if (error instanceof HttpError) throw error;
+    const details = collectExecFileErrorDetails(error);
     logger?.error(
-      { ...execDetailsToLogFields(collectExecFileErrorDetails(error)), type, lang },
+      { ...execDetailsToLogFields(details), type, lang },
       `Error downloading ${type} subtitles`
     );
 
@@ -463,7 +485,13 @@ async function runYtDlpAndExtractSubtitles(
         logger?.error({ error: readError, subtitleFile }, 'Error reading subtitle file');
       }
     }
-    rethrowInfra(error);
+    // A private or removed video fails the audio and info runs the same way. Before #117, null
+    // here started both: 3 runs and 4.3 s (median) per call in a burst of 49 private videos
+    // (production logs, measured 2026-11-12).
+    const { reason } = details;
+    if (reason && (YT_DLP_INFRA_REASONS.has(reason) || VIDEO_GONE_REASONS.has(reason))) {
+      throw new YtDlpError(reason);
+    }
     return null;
   }
 }
@@ -479,6 +507,8 @@ async function runYtDlpAndExtractSubtitles(
  * @param format - subtitle format: srt, vtt, ass, lrc (default from YT_DLP_SUB_FORMAT or srt)
  * @param logger - Fastify logger instance for structured logging
  * @returns the text; '' when the run went through with no text; null when the run failed
+ * @throws YtDlpError when the run failed with an infra class, or said that the video is private
+ *   or removed (#117)
  */
 export async function downloadSubtitles(
   url: string,
@@ -495,7 +525,7 @@ export async function downloadSubtitles(
   // as a step rather than as a series being born.
   primeSubtitleRequests(platform);
   const tempDir = tmpdir();
-  const outputPath = join(tempDir, urlToSafeBase(url, 'subtitles'));
+  const outputPath = join(tempDir, uniqueTempName('subtitles'));
   const { jsRuntimes, remoteComponents, cookiesFilePathFromEnv } = getYtDlpEnv();
 
   let cookiesPathToUse = cookiesFilePathFromEnv;
@@ -549,7 +579,11 @@ export async function downloadSubtitles(
     return content;
   } catch (error) {
     const limited = noteIfRateLimited(url, error);
-    recordSubtitleRequest(platform, limited ? 'rate_limited' : 'error');
+    // An answer about the video counted as `ok` when the caption run returned null for it. The
+    // run now throws it (#117), and the count stays: `error` is a run that the server could not
+    // complete.
+    const gone = error instanceof YtDlpError && VIDEO_GONE_REASONS.has(error.reason);
+    recordSubtitleRequest(platform, limited ? 'rate_limited' : gone ? 'ok' : 'error');
     rethrowInfra(error);
     logger?.error({ error }, 'Error downloading subtitles');
     return null;
@@ -677,15 +711,59 @@ function execDetailsToLogFields(d: ExecFileErrorDetails): Record<string, unknown
   return out;
 }
 
+/**
+ * Masks the proxy as every other log line does (`<proxy>`, #99), then replaces each other URL,
+ * and any other value after `-http_proxy`, with `<url>`. Use it only for a log line of an ffmpeg
+ * run. Node puts the whole command line into the message and `cmd` of a failed run, and ffmpeg
+ * names its input in stderr. A stream URL holds a signature and the IP address of the server, and
+ * a proxy URL can hold a password. Do not use it for the `cmd` of a yt-dlp failure: operator
+ * tooling reads that field to hash the video address.
+ */
+function maskFfmpegLogText(text: string): string {
+  return maskProxyInLogText(text).replace(
+    /(?<=-http_proxy )(?!<proxy>)\S+|[a-z][a-z\d+.-]*:\/\/\S+/gi,
+    '<url>'
+  );
+}
+
+/**
+ * Counts one playlist run in `subtitle_requests_total{path="playlist"}` (#105). Each delivered
+ * track is one answered request. Pass `failure` for a run that did not exit 0. A 429 is one
+ * refused request, whatever the exit code. Any other infra failure is one error. A failure
+ * that is not infra counts only when the run delivered no track and did not stop at maxItems
+ * (exit 101). In a run that delivered tracks, such a failure is one item, for example a
+ * private or removed video, and that item sent no caption request.
+ */
+function countPlaylistRun(
+  platform: string,
+  delivered: number,
+  failure?: ExecFileErrorDetails
+): void {
+  recordSubtitleRequest(platform, 'ok', 'playlist', delivered);
+  if (!failure) return;
+  const { reason, exitCode } = failure;
+  if (reason === 'rate_limited') {
+    recordSubtitleRequest(platform, 'rate_limited', 'playlist');
+  } else if (
+    (reason && YT_DLP_INFRA_REASONS.has(reason)) ||
+    (delivered === 0 && exitCode !== 101)
+  ) {
+    recordSubtitleRequest(platform, 'error', 'playlist');
+  }
+}
+
 async function runPlaylistVerboseReplay(
   url: string,
+  platform: string,
   buildFullArgs: (quiet: boolean, verbose: boolean) => string[],
+  readResults: () => Promise<PlaylistSubtitlesResult[]>,
   deadline: number,
   logger?: FastifyBaseLogger
 ): Promise<void> {
   if (process.env.YT_DLP_VERBOSE_ON_ERROR !== '1') {
     return;
   }
+  let replayDetails: ExecFileErrorDetails | undefined;
   try {
     // A hold means that the platform just refused. A replay would ask for every item again
     // (ADR 002).
@@ -698,13 +776,18 @@ async function runPlaylistVerboseReplay(
   } catch (replayErr: unknown) {
     // A hold, a full queue and a late slot start no run, so there is no stderr to log.
     if (replayErr instanceof HttpError) return;
-    const replayDetails = collectExecFileErrorDetails(replayErr);
+    replayDetails = collectExecFileErrorDetails(replayErr);
     logger?.error(execDetailsToLogFields(replayDetails), 'yt-dlp playlist verbose replay stderr');
   }
+  // The replay asks for every item again. The call does not return its tracks, but the
+  // caption endpoint got the requests (#105).
+  const replayed = await readResults().catch(() => []);
+  countPlaylistRun(platform, replayed.length, replayDetails);
 }
 
 async function handlePlaylistDownloadError(
   url: string,
+  platform: string,
   error: unknown,
   readResults: () => Promise<PlaylistSubtitlesResult[]>,
   buildFullArgs: (quiet: boolean, verbose: boolean) => string[],
@@ -714,6 +797,7 @@ async function handlePlaylistDownloadError(
 ): Promise<PlaylistSubtitlesResult[]> {
   const details = collectExecFileErrorDetails(error);
   const partial = await readResults().catch(() => []);
+  countPlaylistRun(platform, partial.length, details);
   // A track clears the hold, also from a run that did not exit 0 (ADR 002). A 429 in this run
   // has just set the hold, and it stays.
   if (partial.length > 0 && details.reason !== 'rate_limited') clearSubtitlesRateLimit(url);
@@ -740,7 +824,7 @@ async function handlePlaylistDownloadError(
     return partial;
   }
 
-  await runPlaylistVerboseReplay(url, buildFullArgs, deadline, logger);
+  await runPlaylistVerboseReplay(url, platform, buildFullArgs, readResults, deadline, logger);
   const reason = details.reason ?? 'unknown';
   // A run that the deadline killed wrote nothing because time ran out (#89). With
   // --ignore-errors, stderr can still name an error on one item, such as a private video, or a
@@ -774,10 +858,9 @@ export async function downloadPlaylistSubtitles(
   // One playlist run asks for as many tracks as it has items: the heaviest caller of the
   // caption endpoint must be the first to stop while the platform is refusing.
   assertSubtitlesNotRateLimited(url);
-  const tempDir = join(
-    tmpdir(),
-    `playlist_subs_${Date.now()}_${Math.random().toString(36).slice(2)}`
-  );
+  const platform = extractPlatformFromUrl(url);
+  primeSubtitleRequests(platform);
+  const tempDir = join(tmpdir(), uniqueTempName('playlist_subs'));
   const outputTemplate = join(tempDir, '%(id)s.%(ext)s');
   const { jsRuntimes, remoteComponents, cookiesFilePathFromEnv } = getYtDlpEnv();
 
@@ -853,15 +936,12 @@ export async function downloadPlaylistSubtitles(
         strictDeadline: deadline,
       });
       logger?.debug({ tempDir }, 'yt-dlp playlist subtitles completed');
-
-      const results = await readPlaylistSubtitleResults();
-      if (results.length > 0) clearSubtitlesRateLimit(url);
-      return results;
     } catch (error: unknown) {
       if (error instanceof HttpError) throw error;
       noteIfRateLimited(url, error);
       return await handlePlaylistDownloadError(
         url,
+        platform,
         error,
         readPlaylistSubtitleResults,
         buildFullArgs,
@@ -870,10 +950,17 @@ export async function downloadPlaylistSubtitles(
         logger
       );
     }
+
+    // Outside the catch above: a read that fails after yt-dlp exited 0 is not a failed run, so
+    // it must not count as a failed caption request or start the verbose replay (#105).
+    const results = await readPlaylistSubtitleResults();
+    countPlaylistRun(platform, results.length);
+    if (results.length > 0) clearSubtitlesRateLimit(url);
+    return results;
   } catch (outerError: unknown) {
     if (outerError instanceof HttpError) throw outerError;
     const details = collectExecFileErrorDetails(outerError);
-    logger?.error(execDetailsToLogFields(details), 'Error preparing playlist subtitle download');
+    logger?.error(execDetailsToLogFields(details), 'Error preparing or reading playlist subtitles');
     throw new YtDlpError(details.reason ?? 'unknown');
   } finally {
     await cookiesCleanup?.();
@@ -979,6 +1066,32 @@ export function whisperMaxDurationSeconds(): number {
 }
 
 /**
+ * Lengths over the ceiling that only the audio run could measure (Instagram and TikTok often
+ * give none before it), keyed by URL. A repeat call then answers too_long without a new audio
+ * run (#107). From 2026-11-06 to 2026-11-09, about 20 such calls asked for each video twice.
+ */
+const measuredOverCeiling = new Map<string, number>();
+
+export function noteMeasuredAudioSeconds(url: string, seconds: number): void {
+  // Delete first, so a repeat moves the key to the end of the insertion order.
+  measuredOverCeiling.delete(url);
+  measuredOverCeiling.set(url, seconds);
+  // ponytail: process-local, at most 1000 URLs, oldest dropped, lost on restart. Move it to the
+  // cache if repeats after a restart or across replicas start to cost audio runs.
+  if (measuredOverCeiling.size > 1000) {
+    measuredOverCeiling.delete(measuredOverCeiling.keys().next().value as string);
+  }
+}
+
+export function measuredAudioSeconds(url: string): number | undefined {
+  return measuredOverCeiling.get(url);
+}
+
+export function resetMeasuredAudioSecondsForTests(): void {
+  measuredOverCeiling.clear();
+}
+
+/**
  * Downloads audio only for a video (for Whisper transcription).
  * Caller must unlink the returned file path when done.
  * @param url - Video URL (any supported platform)
@@ -990,7 +1103,7 @@ export async function downloadAudio(
   logger?: FastifyBaseLogger
 ): Promise<string | null> {
   const tempDir = tmpdir();
-  const outputBase = join(tempDir, urlToSafeBase(url, 'audio'));
+  const outputBase = join(tempDir, uniqueTempName('audio'));
   const outputTemplate = `${outputBase}.%(ext)s`;
   const { jsRuntimes, remoteComponents, cookiesFilePathFromEnv, proxyFromEnv } = getYtDlpEnv();
 
@@ -1004,9 +1117,13 @@ export async function downloadAudio(
 
   // TikTok has no audio-only format: every format holds video and sound, so without the
   // last fallback yt-dlp stops with "Requested format is not available" (#63).
+  // Facebook's plain sd/hd formats carry no codec fields, so bestaudio (needs vcodec none)
+  // and [acodec!=none] (drops an unknown acodec) match nothing and yt-dlp stops with the same
+  // error. Plain best keeps a format with unknown codecs, and yt-dlp reaches it only when the
+  // earlier alternatives match nothing, so YouTube and TikTok keep their choice (#108).
   const audioFormat =
     (process.env.YT_DLP_AUDIO_FORMAT ?? '').trim() ||
-    'bestaudio[abr<=192]/bestaudio/best*[acodec!=none]';
+    'bestaudio[abr<=192]/bestaudio/best*[acodec!=none]/best';
   const audioQualityNum = parseIntEnv('YT_DLP_AUDIO_QUALITY', 5);
   const audioQuality = audioQualityNum < 0 || audioQualityNum > 9 ? '5' : String(audioQualityNum);
 
@@ -1044,6 +1161,7 @@ export async function downloadAudio(
   });
   appendYtDlpAudioArgs(optionalArgs);
   const args = [...baseArgs, ...optionalArgs, url];
+  const baseName = outputBase.split(/[/\\]/).pop() ?? '';
 
   try {
     await logCookiesFileStatus(logger, cookiesFilePathFromEnv);
@@ -1055,19 +1173,27 @@ export async function downloadAudio(
     });
     await new Promise((resolve) => setTimeout(resolve, 100));
 
-    const { readdir } = await import('node:fs/promises');
-    const baseName = outputBase.split(/[/\\]/).pop() ?? '';
     const files = await readdir(tempDir);
     const audioFile = files.find(
       (f) =>
         f.startsWith(baseName) && (f.endsWith('.m4a') || f.endsWith('.webm') || f.endsWith('.mp3'))
     );
     if (audioFile) {
+      // Off YouTube a rate limit covers the whole page (Instagram sends the client to its login
+      // page, #128), so audio from the platform proves that it answers this server again. Most
+      // Instagram posts have no caption track, and without this the hold would never clear and
+      // would grow to an hour. YouTube limits its caption endpoint alone (ADR 002), so audio
+      // proves nothing there.
+      // ponytail: "every platform but YouTube" is a guess; add a platform when its caption
+      // limit is shown to be separate from its pages.
+      if (extractPlatformFromUrl(url) !== 'youtube') clearSubtitlesRateLimit(url);
       const audioPath = join(tempDir, audioFile);
       if (maxDuration > 0) {
         const duration = await probeDurationSeconds(audioPath, logger);
         if (!(Math.floor(duration) <= maxDuration)) {
           await unlink(audioPath).catch(() => {});
+          // NaN (ffprobe failed) is not a length, so that answer stays stt_failed.
+          if (Number.isFinite(duration)) noteMeasuredAudioSeconds(url, duration);
           logger?.info(
             { maxDuration, duration },
             'No audio for Whisper: video too long or of unknown length'
@@ -1097,6 +1223,28 @@ export async function downloadAudio(
       },
       'Error downloading audio via yt-dlp'
     );
+    // The last fallback downloads a whole video. When the video has no sound, the extraction
+    // fails and yt-dlp leaves the video in the temp dir (#108).
+    const leftovers = await readdir(tempDir).catch(() => [] as string[]);
+    for (const f of leftovers) {
+      if (f.startsWith(`${baseName}.`)) await unlink(join(tempDir, f)).catch(() => {});
+    }
+    // A platform or server failure is not "no subtitles" (#104). A 429 here does not start the
+    // caption hold: ADR 002 covers caption downloads only. "Requested format is not available"
+    // means that this video has no format the audio chain takes (#63, #108), not a broken
+    // platform, so it does not count as `extractor` here. Node puts stderr in the message too.
+    const ownLines = (text?: string) =>
+      text
+        ?.split('\n')
+        .filter((l) => !/requested format is not available/i.test(l))
+        .join('\n');
+    const { message, stderr, signal } = collectExecFileErrorDetails(error);
+    const reason = classifyYtDlpFailure({
+      message: ownLines(message) ?? '',
+      stderr: ownLines(stderr),
+      signal,
+    });
+    if (YT_DLP_INFRA_REASONS.has(reason)) throw new YtDlpError(reason);
     return null;
   } finally {
     await cookiesCleanup?.();
@@ -1128,12 +1276,29 @@ export type CaptureVideoFrameOutcome =
 type VideoStreamInfo = {
   videoId: string | null;
   durationSeconds: number | null;
+  /** format_id, protocol, ext and vcodec of the chosen format, for a log line only (#90). */
+  streamFormat: Record<string, unknown> | null;
   streamUrls: string[];
 };
 
-/** Prefers a single mp4 video stream no wider than the requested frame; falls back to best. */
+/**
+ * Prefers an H.264 video stream no wider than the requested frame. The next choices take a
+ * stream that is not HLS: first mp4, then any. The last choices are the old ones.
+ *
+ * yt-dlp ranks VP9 and AV1 above H.264, and YouTube marks its HLS VP9 formats (602 to 628)
+ * as mp4. So the old first choice, mp4 alone, took format 605 over the H.264 format 230 of
+ * the same size. The ffmpeg of the image (5.1.9) has the VP9 and AV1 decoders, but it finds
+ * no video stream in HLS VP9: the direct read fails, and the clip of the section download is
+ * a 262-byte mp4 without a stream (run in the image, 2026-11-12). H.264 over HLS gave a frame
+ * in the same run. In the first 11.5 hours of 1.5.32, 7 of 13 failed captures were HLS VP9
+ * on YouTube, and none was H.264 (#116).
+ *
+ * Four more failures were AV1 on Bilibili. Their cause is not known: no run reproduced them.
+ */
 function buildFrameFormatSelector(width: number): string {
-  return `bv*[width<=?${width}][ext=mp4]/bv*[width<=?${width}]/bv*/b`;
+  const fits = `bv*[width<=?${width}]`;
+  const notHls = `${fits}[protocol!*=m3u8]`;
+  return `${fits}[vcodec~='^(avc|h264)']/${notHls}[ext=mp4]/${notHls}/${fits}/bv*/b`;
 }
 
 /** ffmpeg scale filter: cap width without upscaling, keep height even (comma escaped for filtergraph). */
@@ -1146,8 +1311,21 @@ function getFrameCaptureTimeout(): number {
 }
 
 /**
- * Fetches video id, duration and direct stream URLs in one yt-dlp call
- * (--print id --print duration --print urls, in that order).
+ * Reads the format line of the stream lookup (#90). A line that does not parse gives null
+ * and never fails the lookup. yt-dlp prints NA when it knows none of the four fields.
+ */
+function parseStreamFormat(line: string | undefined): Record<string, unknown> | null {
+  try {
+    const { format_id, protocol, ext, vcodec } = JSON.parse(line ?? '') as Record<string, unknown>;
+    return { format_id, protocol, ext, vcodec };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Fetches the video id, the duration, the chosen format and the direct stream URLs in one
+ * yt-dlp call (one --print each, in that order).
  */
 async function fetchVideoStreamInfo(
   url: string,
@@ -1165,6 +1343,11 @@ async function fetchVideoStreamInfo(
     'id',
     '--print',
     'duration',
+    // The chosen format as one JSON line (#90). JSON quotes each value, so no value can break
+    // the line. Keep the braces free of spaces: with a space, yt-dlp 2026.03.13 printed NA
+    // (offline run on a local info file, 2026-10-30).
+    '--print',
+    '%(.{format_id,protocol,ext,vcodec})j',
     '--print',
     'urls',
     ...envArgs,
@@ -1184,12 +1367,15 @@ async function fetchVideoStreamInfo(
     if (lines.length < 2) {
       return null;
     }
-    const [idLine, durationLine, ...urlLines] = lines;
+    const [idLine, durationLine, ...rest] = lines;
     const duration = Number.parseFloat(durationLine);
     return {
       videoId: idLine && idLine !== 'NA' ? idLine : null,
       durationSeconds: Number.isFinite(duration) ? duration : null,
-      streamUrls: urlLines.filter((l) => /^https?:\/\//i.test(l)),
+      // A JSON line never passes the URL filter, and a URL never parses as JSON. So a missing
+      // format line costs only the format, never a stream URL.
+      streamFormat: parseStreamFormat(rest[0]),
+      streamUrls: rest.filter((l) => /^https?:\/\//i.test(l)),
     };
   } catch (error: unknown) {
     const details = collectExecFileErrorDetails(error);
@@ -1197,6 +1383,68 @@ async function fetchVideoStreamInfo(
     rethrowKnown(error, details);
     return null;
   }
+}
+
+// In the week to 2026-10-29, 87% of about 7,800 frame calls were for a video that the server
+// looked up in the previous 10 minutes. Eight videos got 42% of the frame calls. For seven of
+// them, the median gap between two frames was 0.4 to 0.7 s. A lookup is one yt-dlp run of
+// about 2.9 s, and its stream URLs stay valid for hours. See ADR 007.
+const STREAM_LOOKUP_TTL_MS = 5 * 60_000;
+
+/**
+ * Stream lookups by format selector and URL. Calls that come while a lookup runs share it.
+ * They live in process memory only: the stream URLs are signed for the address of this
+ * server, so they never go to Redis.
+ *
+ * ponytail: the map has no size cap and no timer. An expired entry leaves at the next miss.
+ * The ceiling is the lookups of the last 5 minutes. With the default cap of 4 processes and
+ * about 2.9 s for each lookup, that is at most about 400 entries. If memory use shows a
+ * need, add a size cap.
+ */
+const streamLookups = new Map<string, { expires: number; info: Promise<VideoStreamInfo | null> }>();
+
+/** Drops a lookup only while the map still holds it, so a late failure never drops a newer one. */
+function dropStreamLookup(key: string, info: Promise<VideoStreamInfo | null>): void {
+  if (streamLookups.get(key)?.info === info) streamLookups.delete(key);
+}
+
+/**
+ * Gives the lookup of the key from the last 5 minutes, or runs a new one.
+ *
+ * ponytail: a waiting call has no timer of its own. The budget of the call that started the
+ * lookup bounds the wait. With a budget of 0, a stalled lookup holds its waiters until it
+ * ends, and new calls join it for the full 5 minutes. If stalls show up with a budget of 0,
+ * give each waiter its own timer.
+ */
+function lookupStreamInfo(
+  key: string,
+  run: () => Promise<VideoStreamInfo | null>
+): Promise<VideoStreamInfo | null> {
+  const now = Date.now();
+  const kept = streamLookups.get(key);
+  if (kept && now < kept.expires) {
+    recordCacheHit('stream');
+    return kept.info;
+  }
+  recordCacheMiss('stream');
+  for (const [k, entry] of streamLookups) {
+    if (entry.expires <= now) streamLookups.delete(k);
+  }
+  const info = run();
+  streamLookups.set(key, { expires: now + STREAM_LOOKUP_TTL_MS, info });
+  // The map keeps no failed lookup. captureVideoFrame drops a lookup that gave no frame.
+  void info.catch(() => dropStreamLookup(key, info));
+  return info;
+}
+
+/** Empties the stream lookups. Exported for tests. */
+export function resetStreamLookupsForTests(): void {
+  streamLookups.clear();
+}
+
+/** The number of stream lookups in the map. Exported for tests. */
+export function streamLookupCountForTests(): number {
+  return streamLookups.size;
 }
 
 async function runFfmpegFrameCapture(opts: {
@@ -1257,7 +1505,10 @@ async function downloadVideoSection(
   logger?: FastifyBaseLogger
 ): Promise<string | null> {
   const tempDir = tmpdir();
-  const outputBase = join(tempDir, urlToSafeBase(url, 'frame_clip'));
+  // Calls that wait on one stream lookup resume together. If their direct reads fail, they can
+  // start this download in the same millisecond. On TikTok and Bilibili, each direct read fails
+  // with 403 (605 frame calls in the week to 2026-10-29).
+  const outputBase = join(tempDir, uniqueTempName('frame_clip'));
   const args = [
     '-f',
     formatSelector,
@@ -1274,6 +1525,7 @@ async function downloadVideoSection(
     ...envArgs,
     url,
   ];
+  let refusal: YtDlpError | undefined;
   try {
     await execFileAsync('yt-dlp', args, {
       maxBuffer: 10 * 1024 * 1024,
@@ -1283,24 +1535,30 @@ async function downloadVideoSection(
     const details = collectExecFileErrorDetails(error);
     logger?.error(execDetailsToLogFields(details), 'Error downloading video section for frame');
     rethrowInfra(error);
+    // A call that reuses a stream lookup runs no lookup of its own. So only this run can say
+    // that the video became private, was removed or is blocked.
+    if (details.reason && details.reason !== 'unknown') refusal = new YtDlpError(details.reason);
     // The clip may still exist despite the error; fall through to the file search.
   }
 
   const { readdir } = await import('node:fs/promises');
   const baseName = outputBase.split(/[/\\]/).pop() ?? '';
+  let clip: string | undefined;
   try {
-    const files = await readdir(tempDir);
-    const clip = files.find((f) => f.startsWith(baseName));
-    return clip ? join(tempDir, clip) : null;
+    clip = (await readdir(tempDir)).find((f) => f.startsWith(baseName));
   } catch {
-    return null;
+    // A failed search is the same as no clip.
   }
+  if (clip) return join(tempDir, clip);
+  if (refusal) throw refusal;
+  return null;
 }
 
 /**
  * Captures a single frame from a video at the given timestamp.
  * Fast path: yt-dlp resolves a direct stream URL and ffmpeg seeks over HTTP.
  * Fallback: yt-dlp downloads a ~2s section and ffmpeg takes its first frame.
+ * A call reuses the lookup of the same URL and width for 5 minutes (lookupStreamInfo).
  * @param url - Video URL (any supported platform)
  * @param timestampSeconds - Frame position from the start of the video
  */
@@ -1316,36 +1574,47 @@ export async function captureVideoFrame(
   const mimeType = format === 'png' ? 'image/png' : 'image/jpeg';
   const outputPath = join(
     tmpdir(),
-    `${urlToSafeBase(url, 'frame')}.${format === 'png' ? 'png' : 'jpg'}`
+    `${uniqueTempName('frame')}.${format === 'png' ? 'png' : 'jpg'}`
   );
   const formatSelector = buildFrameFormatSelector(width);
+  const lookupKey = JSON.stringify([formatSelector, url]);
   // One budget for the whole call, not one per process: the lookup, the direct reads, the
   // section download and the clip read each used to get all of it. 0 means no limit.
   const budget = getFrameCaptureTimeout();
   const deadline = budget > 0 ? Date.now() + budget : undefined;
 
   const { jsRuntimes, remoteComponents, cookiesFilePathFromEnv, proxyFromEnv } = getYtDlpEnv();
-  let cookiesPathToUse = cookiesFilePathFromEnv;
+  // A lookup hit whose direct read gives a frame runs no yt-dlp, so it makes no cookies copy.
+  // Any other call makes one copy for its yt-dlp runs, and `finally` deletes it (ADR 004).
   let cookiesCleanup: (() => Promise<void>) | undefined;
-  if (cookiesFilePathFromEnv) {
-    const resolved = await copyCookiesFile(cookiesFilePathFromEnv);
-    cookiesPathToUse = resolved.path;
-    cookiesCleanup = resolved.cleanup;
-  }
-  const envArgs: string[] = [];
-  appendYtDlpEnvArgs(envArgs, {
-    jsRuntimes,
-    remoteComponents,
-    cookiesFilePathFromEnv: cookiesPathToUse,
-    proxyFromEnv,
-  });
+  let envArgsReady: Promise<string[]> | undefined;
+  const getEnvArgs = () =>
+    (envArgsReady ??= (async () => {
+      let cookiesPathToUse = cookiesFilePathFromEnv;
+      if (cookiesFilePathFromEnv) {
+        const resolved = await copyCookiesFile(cookiesFilePathFromEnv);
+        cookiesPathToUse = resolved.path;
+        cookiesCleanup = resolved.cleanup;
+      }
+      const envArgs: string[] = [];
+      appendYtDlpEnvArgs(envArgs, {
+        jsRuntimes,
+        remoteComponents,
+        cookiesFilePathFromEnv: cookiesPathToUse,
+        proxyFromEnv,
+      });
+      return envArgs;
+    })());
 
   let clipPath: string | null = null;
   try {
     await logCookiesFileStatus(logger, cookiesFilePathFromEnv);
     logger?.info({ timestampSeconds, format, width }, 'Capturing video frame');
 
-    const streamInfo = await fetchVideoStreamInfo(url, formatSelector, envArgs, deadline, logger);
+    const lookup = lookupStreamInfo(lookupKey, async () =>
+      fetchVideoStreamInfo(url, formatSelector, await getEnvArgs(), deadline, logger)
+    );
+    const streamInfo = await lookup;
     const videoId = streamInfo?.videoId ?? extractYouTubeVideoId(url) ?? 'unknown';
 
     if (
@@ -1380,20 +1649,26 @@ export async function captureVideoFrame(
           return { ok: true, videoId, data, mimeType };
         }
       } catch (error: unknown) {
+        // A read refused before ffmpeg starts (busy, or no budget left) says nothing about the
+        // stream URLs, so the lookup stays. The answer "beyond the duration" above keeps it too.
         if (error instanceof HttpError) throw error;
         lastError = error;
         logger?.warn(
-          { error: maskProxyInLogText(error instanceof Error ? error.message : String(error)) },
+          { error: maskFfmpegLogText(error instanceof Error ? error.message : String(error)) },
           'Direct stream frame capture failed, trying section download fallback'
         );
       }
     }
 
+    // No stream of this lookup gave a frame, or it had none. A reused lookup can hold URLs
+    // that stopped working, so the next call looks the video up again. This call takes the
+    // section download as before and runs no second lookup.
+    dropStreamLookup(lookupKey, lookup);
     clipPath = await downloadVideoSection(
       url,
       timestampSeconds,
       formatSelector,
-      envArgs,
+      await getEnvArgs(),
       deadline,
       logger
     );
@@ -1419,13 +1694,39 @@ export async function captureVideoFrame(
 
     // The clip read has no next stage to notice that the budget ran out while it ran.
     if (deadline !== undefined && Date.now() >= deadline) throw new YtDlpError('timeout');
+    // In the week to 2026-10-29, 240 frame calls on YouTube ended with "Output file #0 does
+    // not contain any stream". No line said which format the server chose (#90).
+    // Never log a stream URL. Log only the number of URLs. A stream URL holds a signature and
+    // the IP address of the server.
+    const clip = clipPath
+      ? {
+          ext: extname(clipPath).slice(1),
+          bytes: (await stat(clipPath).catch(() => null))?.size ?? null,
+        }
+      : null;
+    logger?.warn(
+      {
+        streamFormat: streamInfo?.streamFormat ?? null,
+        streamUrlCount: streamInfo?.streamUrls.length ?? 0,
+        clip,
+      },
+      'Frame capture produced no image'
+    );
     const details = collectExecFileErrorDetails(
       lastError ??
         new Error(
           'No frame produced (timestamp may be beyond the end of the video or the stream is not seekable).'
         )
     );
-    logger?.error(execDetailsToLogFields(details), 'Error capturing video frame');
+    logger?.error(
+      Object.fromEntries(
+        Object.entries(execDetailsToLogFields(details)).map(([key, value]) => [
+          key,
+          typeof value === 'string' ? maskFfmpegLogText(value) : value,
+        ])
+      ),
+      'Error capturing video frame'
+    );
     return { ok: false, reason: 'capture_failed', videoId, details };
   } finally {
     await cookiesCleanup?.();
@@ -1586,10 +1887,7 @@ async function logCookiesFileStatus(
 export async function copyCookiesFile(
   originalPath: string
 ): Promise<{ path: string; cleanup: () => Promise<void> }> {
-  const tempPath = join(
-    tmpdir(),
-    `cookies_${Date.now()}_${Math.random().toString(36).slice(2)}.txt`
-  );
+  const tempPath = join(tmpdir(), `${uniqueTempName('cookies')}.txt`);
   // 0600: a cookies file is a signed-in session, and tmpdir may be shared.
   await writeFile(tempPath, await readFile(originalPath), { mode: 0o600 });
   return {
@@ -1612,6 +1910,15 @@ export type AppendYtDlpEnvArgsOptions = {
   /** When true, ignore YT_DLP_NO_WARNINGS: the metadata run reads the warnings (rethrowRefusalWarning). */
   keepWarnings?: boolean;
 };
+
+/**
+ * The yt-dlp extractors that a run may load: the families of the 11 supported platforms
+ * (`--use-extractors`, ADR 009). yt-dlp matches each
+ * comma-separated regex against the whole extractor name, without case. `vm.tiktok` is the
+ * TikTok short-link extractor, whose name does not start with its family.
+ */
+export const SUPPORTED_EXTRACTORS =
+  '(?:youtube|twitter|instagram|tiktok|twitch|vimeo|facebook|bilibili|vk|dailymotion|reddit).*,vm\\.tiktok';
 
 // Exported for testing.
 export function appendYtDlpEnvArgs(
@@ -1683,6 +1990,9 @@ export function appendYtDlpEnvArgs(
     const parts = extraArgs.split(/\s+/).filter((p) => p.length > 0);
     out.push(...parts);
   }
+
+  // Last on purpose: yt-dlp takes the last --use-extractors, so YT_DLP_EXTRA_ARGS cannot widen it.
+  out.push('--use-extractors', SUPPORTED_EXTRACTORS);
 }
 
 /**

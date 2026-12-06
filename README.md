@@ -143,7 +143,7 @@ Input:
 - `url` — a playlist URL, or a watch URL with `list=`
 - `type`, `lang`, `format` — the same as `get_raw_subtitles`, except that `lang` is required: the original language is picked only for one video at a time
 - `playlistItems` — a yt-dlp `-I` value such as `1:5`, `1,3,7`, or `-1`
-- `maxItems` — the maximum number of videos
+- `maxItems` — the maximum number of videos, from 1 to 20. The default is 10. A larger value gets an input error
 
 Response: `results`. Each item has `videoId` and `text`.
 
@@ -159,13 +159,21 @@ Input:
 
 Response: `results`. Each item has `videoId`, `title`, `url`, `duration`, `uploader`, `viewCount`, and `thumbnail`.
 
+#### `open_subtitle_file` (app only)
+
+The ChatGPT desktop app calls this tool when you open a local `.srt` or `.vtt` file. The model cannot call it. The widget shows the cues with their times and a search field. ChatGPT reads the file for the widget, so the file does not go to the server, and the server makes no request to a platform. The ChatGPT web and mobile apps do not open files in apps.
+
+Input: `file.name` and `file.resourceUri`, which the host sends.
+
 </details>
+
+The [plugin/](plugin/) folder is a plugin package for ChatGPT and Codex. It connects to the hosted endpoint and adds four skills (written workflows for the model): summarize a video, quote it with timestamps, digest a playlist, and show the frame at a time. The skills add no retries and no probes. A video costs one caption request, plus one follow-up when the server answers with a list of tracks. The portal reads the listing (name, subtitle, description, links and icons) from `plugin.json`, and a ZIP replaces the listing that the portal has. For each new ZIP, set a new `version` in `plugin.json`. To make the ZIP for the OpenAI submission portal, run `cd plugin && zip -r ../transcriptor-plugin.zip . -x '.*' '*/.*'`.
 
 ---
 
 ## 📺 Widgets
 
-Four tools have an interactive interface: `get_transcript`, `get_video_info`, `get_video_frame`, and `search_videos`. Clients that support [MCP Apps](https://github.com/modelcontextprotocol/ext-apps) and the ChatGPT Apps SDK show this interface in the chat. Other clients get the same data as text and JSON.
+Five tools have an interactive interface: `get_transcript`, `get_video_info`, `get_video_frame`, `search_videos`, and `open_subtitle_file` (a local subtitle file in the ChatGPT desktop app). Clients that support [MCP Apps](https://github.com/modelcontextprotocol/ext-apps) and the ChatGPT Apps SDK show this interface in the chat. Other clients get the same data as text and JSON.
 
 <table>
   <tr>
@@ -236,20 +244,27 @@ The server starts with no environment variables. Each variable below is optional
 | Variable | Default | Function |
 | --- | --- | --- |
 | `MCP_PORT` and `MCP_HOST` | `4200` and `0.0.0.0` | The HTTP listener |
-| `COOKIES_FILE_PATH` | — | A Netscape cookies file for videos that need an account. See [cookies.example.txt](cookies.example.txt) |
+| `MCP_ALLOWED_ORIGINS` | `localhost`, `127.0.0.1` and `[::1]`, any port | The web origins that the `/mcp` Origin rule allows. An origin is the scheme, host and port of a web page, such as `https://app.example.com` or `https://app.example.com:8443`. Comma separated, no quotes. A request with another `Origin` header gets `403`. A request without `Origin` always passes. A value replaces the default. An entry that is not an http or https origin, such as `null`, is dropped with one warning at start. If no entry is left, every `Origin` gets `403`. `*` turns the rule off. This list only stops the `403`: if a page on another origin calls `/mcp` directly, it also needs CORS handling in front of the server, because the server answers no preflight |
+| `COOKIES_FILE_PATH` | — | A Netscape cookies file for videos that need an account. See [cookies.example.txt](cookies.example.txt). The image runs as uid 1000, so this user must be able to read the mounted file, for example with mode 0644 |
 | `WHISPER_MODE` | `off` | Set `local` or `api` to transcribe the audio when a video has no subtitles. Then set `WHISPER_BASE_URL` or `WHISPER_API_KEY`. `WHISPER_MAX_DURATION_SECONDS` skips longer videos and live streams; a video whose length the platform does not report is measured with `ffprobe` after the audio download |
+| `WHISPER_MAX_CONCURRENCY` | `2` | How many speech-to-text jobs may run at once. A call that needs a new job above this number is refused at once with "server busy". A call for the same video, language and format joins the running job. Each job holds its audio file in memory. A job keeps its place until it ends, also after its caller stops waiting at `WHISPER_TIMEOUT`, up to `WHISPER_BACKGROUND_TIMEOUT`. With `WHISPER_BACKGROUND_TIMEOUT=0`, a stuck job keeps its place until a restart. `0` sets no limit |
 | `CACHE_MODE` | `off` | Set `redis` and `CACHE_REDIS_URL` to cache subtitles and metadata |
 | `YT_DLP_MAX_CONCURRENCY` | `4` | How many yt-dlp/ffmpeg processes may run at once. `YT_DLP_MAX_QUEUE` (`8`) is how many calls may wait; beyond that a call is refused at once with "server busy". A call peaks at ~40 MiB, so the cap bounds platform throttling and latency, not memory |
 | `SUBTITLES_RATE_LIMIT_HOLD_MS` | `600000` | After a platform answers 429 to a subtitle download, the server stops asking that platform for subtitles for this long and answers `rate_limited` right away. Each repeat doubles the wait, up to an hour; a successful download clears it. Metadata is not held back |
 | `CANARY_INTERVAL_MS` | `900000` | How often the HTTP server fetches one transcript to prove the path still works. `0` turns it off; `CANARY_URL` picks the video |
+| `SENTRY_USER_HASH_SECRET` | — | Behind a gateway that sends `x-mcpal-user-id`: each tool call sends one Sentry log with a hashed user id and a hashed video key, so that Sentry counts the users who meet errors and shows the calls of one user on one video. Needs `SENTRY_DSN`. See [ADR 008](docs/adr/008-sentry-user-from-gateway-id.md) |
 | `YT_DLP_*` | — | Timeouts, proxy, and JS runtimes. See [.env.example](.env.example) |
 
-The same port serves `GET /health` and `GET /metrics`. The metrics are in Prometheus format and include the `mcp_*` counters.
+The same port serves `GET /health` and `GET /metrics`. The metrics are in Prometheus format and include the `mcp_*` counters. `mcp_tool_calls_total` counts calls by `tool` and `source`. The source is `widget` when a widget made the call, and `model` for all other calls.
 
 <details>
 <summary><b>Transport, REST API, and development</b></summary>
 
 **Transport.** The server accepts `POST /mcp` only. `GET` and `DELETE` return `405`. The server is stateless and sends no `Mcp-Session-Id`.
+
+The endpoint speaks both versions of the MCP protocol. A client of the 2026-07-28 version sends `server/discover` and puts the version in each request. A client of an older version (2024-10-07 to 2025-11-25) starts with `initialize`. Both get the same tools. A long tool call gets an SSE comment every 15 s in both versions, so a proxy with an idle timeout keeps the connection open.
+
+If a `POST`, `GET` or `DELETE` request to `/mcp` has an `Origin` header that `MCP_ALLOWED_ORIGINS` does not allow, the server answers `403`. A browser sends this header with every `POST`. This stops DNS rebinding, in which a hostile web page points its own domain name at your server. Most MCP clients run outside a browser and send no `Origin`, so their requests pass.
 
 The Node process does not check bearer tokens. Put a reverse proxy or a gateway in front of it for authentication and TLS. The hosted endpoint works this way.
 
@@ -259,23 +274,25 @@ The Node process does not check bearer tokens. Put a reverse proxy or a gateway 
 docker run --rm -p 3000:3000 artsamsonov/transcriptor-mcp-api:latest
 ```
 
-The Swagger interface is at `http://localhost:3000/docs`. For a full stack with the API and the MCP server, read [docker-compose.example.yml](docker-compose.example.yml).
+The Swagger interface is at `http://localhost:3000/docs`. This image also runs as uid 1000, so a mounted cookies file must be readable for this user. The REST API sends no CORS headers by default, so web pages of other origins cannot read its answers. To let a browser app read them, set `CORS_ALLOWED_ORIGINS` to a comma-separated list of origins. Behind a reverse proxy, set `TRUST_PROXY` to the addresses or CIDRs of your proxies, comma-separated. Then `RATE_LIMIT_MAX` counts each client address from `X-Forwarded-For`, not the address of the proxy. Do not use `true` unless the proxy replaces `X-Forwarded-For`: with `true`, the first address counts, and a caller can write it. For a full stack with the API and the MCP server, read [docker-compose.example.yml](docker-compose.example.yml).
 
 **Development.**
 
 ```bash
 npm ci
 npm run build
-npm run start:mcp        # stdio
-npm run start:mcp:http   # Streamable HTTP on port 4200
+npm run --silent start:mcp   # stdio (--silent keeps the npm banner off stdout)
+npm run start:mcp:http       # Streamable HTTP on port 4200
 npm test
 ```
 
+To run the server code from `src/` and restart on each change there, use `npm run dev` (REST API on port 3000), `npm run dev:mcp:http` (port 4200) or `npm run --silent dev:mcp` (stdio). A restart writes a line to stdout, so use `dev:mcp` only for manual runs, not with an MCP client. The widgets still come from `dist/ui/`, so run `npm run build:ui` first and after each `ui/` edit.
+
 You need Node.js 22 or later (20 still works, but it reached end of life in April 2026), and `yt-dlp` in your PATH. Frame capture needs `ffmpeg`, and `WHISPER_MAX_DURATION_SECONDS` needs `ffprobe` (both ship in the same package, and in the Docker image). Other scripts: `lint`, `type-check`, `format`, `test:coverage`, `test:e2e:api`, and `test:e2e:mcp`.
 
-**Releases.** The maintainer cuts them. The steps are in [.claude/skills/release/SKILL.md](.claude/skills/release/SKILL.md). The version comes from `package.json` at runtime, through [src/version.ts](src/version.ts). Pushing a `v*` tag makes CI build both images and publish the [MCP Registry](https://registry.modelcontextprotocol.io) entry from [server.json](server.json).
+**Releases.** The maintainer cuts them. The version comes from `package.json` at runtime, through [src/version.ts](src/version.ts). Pushing a `v*` tag makes CI build both images and publish the [MCP Registry](https://registry.modelcontextprotocol.io) entry from [server.json](server.json).
 
-**Layout.** `src/mcp.ts` (stdio entry), `src/mcp-http.ts` (Streamable HTTP), `src/mcp-core.ts` (tools, prompts, widgets), `src/youtube.ts` (yt-dlp), `src/whisper.ts`, `src/cache.ts`, `src/index.ts` (REST API), `load/` (k6), and `src/e2e/` (Docker smoke tests).
+**Layout.** `src/mcp.ts` (stdio entry), `src/mcp-http.ts` (Streamable HTTP), `src/mcp-core.ts` (tools, prompts, widgets), `src/youtube.ts` (yt-dlp), `src/whisper.ts`, `src/cache.ts`, `src/rest-app.ts` (REST API), `load/` (k6), and `src/e2e/` (Docker smoke tests).
 
 </details>
 

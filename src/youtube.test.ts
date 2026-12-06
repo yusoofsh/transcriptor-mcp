@@ -1,13 +1,23 @@
 import { execFile } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
 import { tmpdir } from 'os';
 import { join, basename, dirname } from 'path';
-import { access, constants, readFile, stat, writeFile, unlink } from 'node:fs/promises';
+import { access, constants, readFile, rm, stat, writeFile, unlink } from 'node:fs/promises';
 import * as youtube from './youtube.js';
 import {
+  assertSubtitlesNotRateLimited,
   noteSubtitlesRateLimited,
   resetSubtitleRateLimitsForTests,
+  subtitlesRefusedSinceTrack,
 } from './subtitle-rate-limit.js';
 import { renderPrometheus } from './metrics.js';
+import { extractPlatformFromUrl } from './platform.js';
+import { ALLOWED_VIDEO_DOMAINS } from './validation.js';
+
+// The file that yt-dlp writes for an `--output` template. Names are unique per call, so a
+// test can learn the name only from the args of the run.
+const outputFile = (args: string[], ext: string): string =>
+  args[args.indexOf('--output') + 1].replace('%(ext)s', ext);
 
 jest.mock('node:child_process', () => ({
   execFile: jest.fn(),
@@ -33,18 +43,21 @@ const {
   appendYtDlpSubtitleArgs,
   resolveSubtitleFormat,
   copyCookiesFile,
-  urlToSafeBase,
   collectExecFileErrorDetails,
   classifyYtDlpFailure,
   captureVideoFrame,
   getImageWidth,
+  resetStreamLookupsForTests,
+  streamLookupCountForTests,
 } = youtube;
 
 describe('youtube', () => {
-  // The hold lives in a module-level map: a case that sets one would silently refuse
-  // every later download in this file.
+  // The caption hold and the frame stream lookups live in module-level maps. A hold that
+  // one case leaves refuses every later download in this file, and a lookup that one case
+  // leaves answers a later frame.
   beforeEach(() => {
     resetSubtitleRateLimitsForTests();
+    resetStreamLookupsForTests();
   });
 
   /** yt-dlp exits non-zero with this on stderr. `promisify` drops everything after the error. */
@@ -319,23 +332,19 @@ today to pay our respects to MCP, which
       const url = 'https://www.youtube.com/watch?v=video123';
       const content = 'subtitle content';
 
-      const timestamp = 1234567890;
-      const dateSpy = jest.spyOn(Date, 'now').mockReturnValue(timestamp);
-      const tempDir = tmpdir();
-      const baseName = urlToSafeBase(url, 'subtitles');
-      const subtitleFileName = `${baseName}.en.srt`;
-      const subtitleFilePath = join(tempDir, subtitleFileName);
-
-      await writeFile(subtitleFilePath, content, 'utf-8');
+      let subtitleFilePath = '';
 
       execFileMock.mockImplementation(
         (
           _file: string,
-          _args: string[],
+          args: string[],
           _options: unknown,
           callback: (error: Error | null, result: { stdout: string; stderr: string }) => void
         ) => {
-          callback(null, { stdout: '', stderr: '' });
+          subtitleFilePath = outputFile(args, 'en.srt');
+          void writeFile(subtitleFilePath, content, 'utf-8').then(() =>
+            callback(null, { stdout: '', stderr: '' })
+          );
         }
       );
 
@@ -344,20 +353,36 @@ today to pay our respects to MCP, which
       expect(execFileMock).toHaveBeenCalled();
       expect(result).toBe(content);
       await expect(access(subtitleFilePath, constants.F_OK)).rejects.toThrow();
+    });
 
+    it('gives each language its own track when calls for one video start in one millisecond', async () => {
+      const url = 'https://www.youtube.com/watch?v=two-langs';
+      const dateSpy = jest.spyOn(Date, 'now').mockReturnValue(1234567890);
+      execFileMock.mockImplementation(
+        (
+          _file: string,
+          args: string[],
+          _options: unknown,
+          cb: (err: null, result: { stdout: string; stderr: string }) => void
+        ) => {
+          const lang = args[args.indexOf('--sub-lang') + 1];
+          void writeFile(outputFile(args, `${lang}.srt`), `track ${lang}`, 'utf-8').then(() =>
+            cb(null, { stdout: '', stderr: '' })
+          );
+        }
+      );
+
+      const [en, de] = await Promise.all([
+        downloadSubtitles(url, 'auto', 'en'),
+        downloadSubtitles(url, 'auto', 'de'),
+      ]);
+
+      expect([en, de]).toEqual(['track en', 'track de']);
       dateSpy.mockRestore();
     });
 
     it("should return '' when the run brings no subtitle file", async () => {
       const url = 'https://www.youtube.com/watch?v=video-no-file';
-      const timestamp = 1234567891;
-      const dateSpy = jest.spyOn(Date, 'now').mockReturnValue(timestamp);
-      const tempDir = tmpdir();
-      const baseName = urlToSafeBase(url, 'subtitles');
-      const subtitleFileName = `${baseName}.en.srt`;
-      const subtitleFilePath = join(tempDir, subtitleFileName);
-
-      await unlink(subtitleFilePath).catch(() => {});
 
       execFileMock.mockImplementation(
         (
@@ -373,30 +398,24 @@ today to pay our respects to MCP, which
       const result = await downloadSubtitles(url, 'auto', 'en');
 
       expect(result).toBe('');
-
-      dateSpy.mockRestore();
     });
 
     it("should return '' when the subtitle file is empty", async () => {
       const url = 'https://www.youtube.com/watch?v=video-empty';
       const content = '   ';
-      const timestamp = 1234567892;
-      const dateSpy = jest.spyOn(Date, 'now').mockReturnValue(timestamp);
-      const tempDir = tmpdir();
-      const baseName = urlToSafeBase(url, 'subtitles');
-      const subtitleFileName = `${baseName}.en.srt`;
-      const subtitleFilePath = join(tempDir, subtitleFileName);
-
-      await writeFile(subtitleFilePath, content, 'utf-8');
+      let subtitleFilePath = '';
 
       execFileMock.mockImplementation(
         (
           _file: string,
-          _args: string[],
+          args: string[],
           _options: unknown,
           callback: (error: Error | null, result: { stdout: string; stderr: string }) => void
         ) => {
-          callback(null, { stdout: '', stderr: '' });
+          subtitleFilePath = outputFile(args, 'en.srt');
+          void writeFile(subtitleFilePath, content, 'utf-8').then(() =>
+            callback(null, { stdout: '', stderr: '' })
+          );
         }
       );
 
@@ -404,23 +423,14 @@ today to pay our respects to MCP, which
 
       expect(result).toBe('');
       await expect(access(subtitleFilePath, constants.F_OK)).resolves.toBeUndefined();
-
-      dateSpy.mockRestore();
+      await unlink(subtitleFilePath).catch(() => {});
     });
 
-    it('should still return content when yt-dlp fails but file exists', async () => {
-      const url = 'https://www.youtube.com/watch?v=video123';
-      const content = 'subtitle content after error';
-
-      const timestamp = 1234567893;
-      const dateSpy = jest.spyOn(Date, 'now').mockReturnValue(timestamp);
-      const tempDir = tmpdir();
-      const baseName = urlToSafeBase(url, 'subtitles');
-      const subtitleFileName = `${baseName}.en.srt`;
-      const subtitleFilePath = join(tempDir, subtitleFileName);
-
-      await writeFile(subtitleFilePath, content, 'utf-8');
-
+    // #117: a null here started speech-to-text and an info run, both failing the same way.
+    it.each([
+      ['private', 'ERROR: [youtube] p1: Private video. Sign in if you have access'],
+      ['unavailable', 'ERROR: [youtube] u1: Video unavailable. This video has been removed'],
+    ])('should throw %s from the caption run instead of returning null', async (reason, stderr) => {
       execFileMock.mockImplementation(
         (
           _file: string,
@@ -428,10 +438,49 @@ today to pay our respects to MCP, which
           _options: unknown,
           callback: (error: Error | null, result: { stdout: string; stderr: string }) => void
         ) => {
+          const error = Object.assign(new Error('yt-dlp failed'), { stdout: '', stderr, code: 1 });
+          callback(error, { stdout: '', stderr });
+        }
+      );
+
+      await expect(
+        downloadSubtitles('https://www.youtube.com/watch?v=gone', 'auto', 'en')
+      ).rejects.toMatchObject({ name: 'YtDlpError', reason });
+    });
+
+    // Unchanged on purpose (#117): the audio run can still work for these videos, so the caller
+    // keeps its fallback.
+    it.each([
+      ['age_restricted', 'ERROR: [youtube] a1: Sign in to confirm your age'],
+      ['geo_blocked', 'ERROR: The uploader has not made this video available in your country'],
+    ])('should still return null when the caption run says %s', async (_reason, stderr) => {
+      mockExecFileFailure(stderr);
+
+      await expect(
+        downloadSubtitles('https://www.youtube.com/watch?v=abc', 'auto', 'en')
+      ).resolves.toBeNull();
+    });
+
+    it('should still return content when yt-dlp fails but file exists', async () => {
+      const url = 'https://www.youtube.com/watch?v=video123';
+      const content = 'subtitle content after error';
+
+      let subtitleFilePath = '';
+
+      execFileMock.mockImplementation(
+        (
+          _file: string,
+          args: string[],
+          _options: unknown,
+          callback: (error: Error | null, result: { stdout: string; stderr: string }) => void
+        ) => {
           const error = new Error('yt-dlp error') as any;
           error.stdout = '';
           error.stderr = 'error';
-          callback(error, { stdout: '', stderr: 'error' });
+          subtitleFilePath = outputFile(args, 'en.srt');
+          void writeFile(subtitleFilePath, content, 'utf-8').then(() =>
+            callback(error, { stdout: '', stderr: 'error' })
+          );
         }
       );
 
@@ -439,8 +488,6 @@ today to pay our respects to MCP, which
 
       expect(result).toBe(content);
       await expect(access(subtitleFilePath, constants.F_OK)).rejects.toThrow();
-
-      dateSpy.mockRestore();
     });
   });
 
@@ -545,6 +592,26 @@ today to pay our respects to MCP, which
       expect(await captionRequests(ytDlpOk)).toBe(before.ok + 1);
     });
 
+    // #117: this run now throws. Before, it returned null and counted as `ok`, the same as every
+    // other answer about the video. Dashboards read `error` as a run that the server could not
+    // complete, so the count stays where it was.
+    it.each([
+      ['private', 'ERROR: [youtube] p1: Private video. Sign in if you have access'],
+      ['unavailable', 'ERROR: [youtube] u1: Video unavailable. This video has been removed'],
+    ])('counts a caption run that says %s as ok, as before', async (_reason, stderr) => {
+      const ok = 'platform="youtube",path="yt_dlp",outcome="ok"';
+      const failed = 'platform="youtube",path="yt_dlp",outcome="error"';
+      const before = { ok: await captionRequests(ok), failed: await captionRequests(failed) };
+
+      mockExecFileFailure(stderr);
+      await youtube
+        .downloadSubtitles('https://www.youtube.com/watch?v=gone', 'auto', 'en')
+        .catch(() => undefined);
+
+      expect(await captionRequests(ok)).toBe(before.ok + 1);
+      expect(await captionRequests(failed)).toBe(before.failed);
+    });
+
     it('answers the next call for that platform without spending a request', async () => {
       mockExecFileFailure('ERROR: HTTP Error 429: Too Many Requests');
 
@@ -560,6 +627,23 @@ today to pay our respects to MCP, which
       expect(execFileMock).toHaveBeenCalledTimes(1);
     });
 
+    it('holds Instagram captions after its login-page rate limit, and only Instagram (#128)', async () => {
+      mockExecFileFailure(
+        'ERROR: [Instagram] DQx: The webpage request was redirected to the login page. You have exceeded the rate-limit for accessing posts anonymously.'
+      );
+
+      await expect(
+        youtube.downloadSubtitles('https://www.instagram.com/reel/DQx/', 'auto', 'en')
+      ).rejects.toMatchObject({ name: 'YtDlpError', reason: 'rate_limited', statusCode: 502 });
+      await expect(
+        youtube.downloadSubtitles('https://www.instagram.com/p/DQy/', 'auto', 'en')
+      ).rejects.toMatchObject({ name: 'YtDlpError', reason: 'rate_limited' });
+      expect(execFileMock).toHaveBeenCalledTimes(1);
+      expect(() =>
+        assertSubtitlesNotRateLimited('https://www.youtube.com/watch?v=x')
+      ).not.toThrow();
+    });
+
     it('clears the limit only when yt-dlp brings back a track', async () => {
       const t0 = 1_700_000_000_000;
       const minute = 60 * 1000;
@@ -567,16 +651,14 @@ today to pay our respects to MCP, which
       const dateSpy = jest.spyOn(Date, 'now').mockReturnValue(t0);
       type Cb = (err: Error | null, result?: { stdout: string; stderr: string }) => void;
       const refuse = () => mockExecFileFailure('ERROR: HTTP Error 429: Too Many Requests');
-      // yt-dlp writes the track next to the output path, which carries the current clock.
-      const answerWithTrack = async () => {
-        await writeFile(
-          join(tmpdir(), `${urlToSafeBase(url, 'subtitles')}.en.srt`),
-          '1\n00:00:01,000 --> 00:00:02,000\nhi\n',
-          'utf-8'
-        );
-        execFileMock.mockImplementation((_f: string, _a: string[], _o: unknown, cb: Cb) =>
-          setImmediate(() => cb(null, { stdout: '', stderr: '' }))
-        );
+      const answerWithTrack = () => {
+        execFileMock.mockImplementation((_f: string, a: string[], _o: unknown, cb: Cb) => {
+          void writeFile(
+            outputFile(a, 'en.srt'),
+            '1\n00:00:01,000 --> 00:00:02,000\nhi\n',
+            'utf-8'
+          ).then(() => cb(null, { stdout: '', stderr: '' }));
+        });
       };
       const call = () => youtube.downloadSubtitles(url, 'auto', 'en');
 
@@ -584,14 +666,14 @@ today to pay our respects to MCP, which
       await call().catch(() => undefined);
 
       dateSpy.mockReturnValue(t0 + 11 * minute);
-      await answerWithTrack();
+      answerWithTrack();
       await expect(call()).resolves.toContain('hi');
 
       // Cleared: a later limit waits the base time again, not twice it.
       refuse();
       await call().catch(() => undefined);
       dateSpy.mockReturnValue(t0 + 22 * minute);
-      await answerWithTrack();
+      answerWithTrack();
       await expect(call()).resolves.toContain('hi');
       dateSpy.mockRestore();
     });
@@ -665,13 +747,64 @@ today to pay our respects to MCP, which
       delete process.env.WHISPER_MAX_DURATION_SECONDS;
     });
 
+    it('gives each call its own audio file when calls for one video start in one millisecond', async () => {
+      const dateSpy = jest.spyOn(Date, 'now').mockReturnValue(1234567894);
+      execFileMock.mockImplementation(
+        (
+          _file: string,
+          args: string[],
+          _options: unknown,
+          cb: (err: null, result: { stdout: string; stderr: string }) => void
+        ) => {
+          void writeFile(outputFile(args, 'm4a'), 'fake audio', 'utf-8').then(() =>
+            cb(null, { stdout: '', stderr: '' })
+          );
+        }
+      );
+
+      const [first, second] = await Promise.all([downloadAudio(url), downloadAudio(url)]);
+
+      expect(first).not.toBeNull();
+      expect(second).not.toBe(first);
+      await unlink(first as string).catch(() => {});
+      await unlink(second as string).catch(() => {});
+      dateSpy.mockRestore();
+    });
+
+    it('clears the caption hold off YouTube when the platform hands over audio (#128)', async () => {
+      // Most Instagram posts have no caption track, so without this the hold never clears.
+      execFileMock.mockImplementation(
+        (
+          _file: string,
+          args: string[],
+          _options: unknown,
+          cb: (err: null, result: { stdout: string; stderr: string }) => void
+        ) => {
+          void writeFile(outputFile(args, 'm4a'), 'fake audio', 'utf-8').then(() =>
+            cb(null, { stdout: '', stderr: '' })
+          );
+        }
+      );
+      const reel = 'https://www.instagram.com/reel/DQx/';
+      resetSubtitleRateLimitsForTests();
+      noteSubtitlesRateLimited(reel);
+      noteSubtitlesRateLimited(url);
+
+      const fromReel = await downloadAudio(reel);
+      const fromWatch = await downloadAudio(url);
+
+      expect(fromReel).not.toBeNull();
+      expect(subtitlesRefusedSinceTrack(reel)).toBe(false);
+      // On YouTube the caption limit leaves pages and media working (ADR 002): audio proves nothing.
+      expect(fromWatch).not.toBeNull();
+      expect(subtitlesRefusedSinceTrack(url)).toBe(true);
+      await unlink(fromReel as string).catch(() => {});
+      await unlink(fromWatch as string).catch(() => {});
+      resetSubtitleRateLimitsForTests();
+    });
+
     it('should pass format and audio-quality to yt-dlp and return path to audio file', async () => {
-      const timestamp = 1234567894;
-      const dateSpy = jest.spyOn(Date, 'now').mockReturnValue(timestamp);
-      const tempDir = tmpdir();
-      const baseName = urlToSafeBase(url, 'audio');
-      const audioFilePath = join(tempDir, `${baseName}.m4a`);
-      await writeFile(audioFilePath, 'fake audio', 'utf-8');
+      let audioFilePath = '';
 
       let capturedArgs: string[] = [];
       execFileMock.mockImplementation(
@@ -683,7 +816,10 @@ today to pay our respects to MCP, which
         ) => {
           expect(file).toBe('yt-dlp');
           capturedArgs = args;
-          callback(null, { stdout: '', stderr: '' });
+          audioFilePath = outputFile(args, 'm4a');
+          void writeFile(audioFilePath, 'fake audio', 'utf-8').then(() =>
+            callback(null, { stdout: '', stderr: '' })
+          );
         }
       );
 
@@ -691,7 +827,7 @@ today to pay our respects to MCP, which
 
       expect(execFileMock).toHaveBeenCalled();
       expect(capturedArgs).toContain('-f');
-      expect(capturedArgs).toContain('bestaudio[abr<=192]/bestaudio/best*[acodec!=none]');
+      expect(capturedArgs).toContain('bestaudio[abr<=192]/bestaudio/best*[acodec!=none]/best');
       expect(capturedArgs).toContain('--audio-quality');
       expect(capturedArgs).toContain('5');
       expect(capturedArgs).toContain('--extract-audio');
@@ -700,10 +836,9 @@ today to pay our respects to MCP, which
       expect(result).toBe(audioFilePath);
 
       await unlink(audioFilePath).catch(() => {});
-      dateSpy.mockRestore();
     });
 
-    it('falls back to a format with sound when the platform has no audio-only format (#63)', async () => {
+    it('falls back to a format with sound, then to any format, when the platform has no audio-only format (#63, #108)', async () => {
       let capturedArgs: string[] = [];
       execFileMock.mockImplementation(
         (
@@ -720,18 +855,114 @@ today to pay our respects to MCP, which
       await downloadAudio(url);
 
       const formatIdx = capturedArgs.indexOf('-f');
-      expect(capturedArgs[formatIdx + 1]).toBe('bestaudio[abr<=192]/bestaudio/best*[acodec!=none]');
+      expect(capturedArgs[formatIdx + 1]).toBe(
+        'bestaudio[abr<=192]/bestaudio/best*[acodec!=none]/best'
+      );
+    });
+
+    describe('a failed audio run with a platform or server cause (#104)', () => {
+      const failWith = (
+        fields: { stderr?: string; signal?: string },
+        leave?: (p: string) => void
+      ) =>
+        execFileMock.mockImplementation(
+          (
+            _file: string,
+            args: string[],
+            _options: unknown,
+            callback: (error: Error | null, result: { stdout: string; stderr: string }) => void
+          ) => {
+            const partial = outputFile(args, 'm4a.part');
+            leave?.(partial);
+            void writeFile(partial, 'partial', 'utf-8').then(() =>
+              // Node puts stderr in the message of a failed run too.
+              callback(
+                Object.assign(new Error(`Command failed: yt-dlp\n${fields.stderr ?? ''}`), {
+                  code: 1,
+                  ...fields,
+                }),
+                {
+                  stdout: '',
+                  stderr: '',
+                }
+              )
+            );
+          }
+        );
+
+      it.each([
+        ['bot_check', { stderr: "ERROR: Sign in to confirm you're not a bot" }],
+        ['rate_limited', { stderr: 'ERROR: HTTP Error 429: Too Many Requests' }],
+        ['timeout', { signal: 'SIGTERM' }],
+        ['extractor', { stderr: 'ERROR: [youtube] abc: nsig extraction failed' }],
+      ])(
+        'throws the 502 error for %s after one run, and removes its files',
+        async (reason, fields) => {
+          let partial = '';
+          failWith(fields, (p) => (partial = p));
+
+          await expect(downloadAudio(url)).rejects.toMatchObject({
+            name: 'YtDlpError',
+            reason,
+            statusCode: 502,
+          });
+          expect(execFileMock).toHaveBeenCalledTimes(1);
+          await expect(access(partial, constants.F_OK)).rejects.toThrow();
+        }
+      );
+
+      it('keeps null for a failure with no known class or a cause about the video', async () => {
+        failWith({ stderr: 'ERROR: something new' });
+        expect(await downloadAudio(url)).toBeNull();
+        failWith({ stderr: 'ERROR: Private video' });
+        expect(await downloadAudio(url)).toBeNull();
+        // This video has no format the audio chain takes (#63, #108): not a broken platform.
+        failWith({ stderr: 'ERROR: [facebook] 123: Requested format is not available' });
+        expect(await downloadAudio(url)).toBeNull();
+        expect(execFileMock).toHaveBeenCalledTimes(3);
+      });
+
+      it('does not start the caption hold on a 429 (ADR 002 covers caption downloads only)', async () => {
+        resetSubtitleRateLimitsForTests();
+        failWith({ stderr: 'ERROR: HTTP Error 429: Too Many Requests' });
+        await expect(downloadAudio(url)).rejects.toMatchObject({ reason: 'rate_limited' });
+        expect(() => assertSubtitlesNotRateLimited(url)).not.toThrow();
+      });
+    });
+
+    it('deletes the video that a failed audio extraction leaves behind (#108)', async () => {
+      // A silent video: the last fallback downloads it, then extraction finds no sound.
+      let videoPath = '';
+      execFileMock.mockImplementation(
+        (
+          _file: string,
+          args: string[],
+          _options: unknown,
+          callback: (error: Error | null, result: { stdout: string; stderr: string }) => void
+        ) => {
+          videoPath = outputFile(args, 'mp4');
+          void writeFile(videoPath, 'fake video', 'utf-8').then(() =>
+            callback(
+              Object.assign(new Error('Command failed: yt-dlp'), {
+                code: 1,
+                stderr:
+                  'ERROR: Postprocessing: WARNING: unable to obtain file audio codec with ffprobe',
+              }),
+              { stdout: '', stderr: '' }
+            )
+          );
+        }
+      );
+
+      expect(await downloadAudio(url)).toBeNull();
+      expect(videoPath).not.toBe('');
+      await expect(access(videoPath, constants.F_OK)).rejects.toThrow();
     });
 
     it('should use YT_DLP_AUDIO_FORMAT and YT_DLP_AUDIO_QUALITY when set', async () => {
       process.env.YT_DLP_AUDIO_FORMAT = 'bestaudio[abr<=128]/ba';
       process.env.YT_DLP_AUDIO_QUALITY = '7';
-      const timestamp = 1234567895;
-      const dateSpy = jest.spyOn(Date, 'now').mockReturnValue(timestamp);
-      const tempDir = tmpdir();
-      const baseName = urlToSafeBase(url, 'audio');
-      const audioFilePath = join(tempDir, `${baseName}.m4a`);
-      await writeFile(audioFilePath, 'fake audio', 'utf-8');
+      let audioFilePath = '';
 
       let capturedArgs: string[] = [];
       execFileMock.mockImplementation(
@@ -742,7 +973,10 @@ today to pay our respects to MCP, which
           callback: (error: Error | null, result: { stdout: string; stderr: string }) => void
         ) => {
           capturedArgs = args;
-          callback(null, { stdout: '', stderr: '' });
+          audioFilePath = outputFile(args, 'm4a');
+          void writeFile(audioFilePath, 'fake audio', 'utf-8').then(() =>
+            callback(null, { stdout: '', stderr: '' })
+          );
         }
       );
 
@@ -754,27 +988,24 @@ today to pay our respects to MCP, which
       expect(capturedArgs[qualityIdx + 1]).toBe('7');
 
       await unlink(audioFilePath).catch(() => {});
-      dateSpy.mockRestore();
     });
 
     it('should use YT_DLP_AUDIO_TIMEOUT when set, else YT_DLP_TIMEOUT', async () => {
-      const timestamp = 1234567896;
-      const dateSpy = jest.spyOn(Date, 'now').mockReturnValue(timestamp);
-      const tempDir = tmpdir();
-      const baseName = urlToSafeBase(url, 'audio');
-      const audioFilePath = join(tempDir, `${baseName}.m4a`);
-      await writeFile(audioFilePath, 'fake audio', 'utf-8');
+      let audioFilePath = '';
 
       let capturedOptions: { timeout?: number } = {};
       execFileMock.mockImplementation(
         (
           _file: string,
-          _args: string[],
+          args: string[],
           options: { timeout?: number },
           callback: (error: Error | null, result: { stdout: string; stderr: string }) => void
         ) => {
           capturedOptions = options;
-          callback(null, { stdout: '', stderr: '' });
+          audioFilePath = outputFile(args, 'm4a');
+          void writeFile(audioFilePath, 'fake audio', 'utf-8').then(() =>
+            callback(null, { stdout: '', stderr: '' })
+          );
         }
       );
 
@@ -785,29 +1016,21 @@ today to pay our respects to MCP, which
 
       delete process.env.YT_DLP_AUDIO_TIMEOUT;
       process.env.YT_DLP_TIMEOUT = '120000';
-      await writeFile(audioFilePath, 'fake audio', 'utf-8');
       await downloadAudio(url);
       expect(capturedOptions.timeout).toBe(120000);
       await unlink(audioFilePath).catch(() => {});
 
       delete process.env.YT_DLP_TIMEOUT;
-      await writeFile(audioFilePath, 'fake audio', 'utf-8');
       await downloadAudio(url);
       expect(capturedOptions.timeout).toBe(60000);
 
       await unlink(audioFilePath).catch(() => {});
-      dateSpy.mockRestore();
     });
 
     it('should pass YT_DLP_AUDIO_CONCURRENT_FRAGMENTS and YT_DLP_AUDIO_LIMIT_RATE to yt-dlp when set', async () => {
       process.env.YT_DLP_AUDIO_CONCURRENT_FRAGMENTS = '4';
       process.env.YT_DLP_AUDIO_LIMIT_RATE = '4M';
-      const timestamp = 1234567897;
-      const dateSpy = jest.spyOn(Date, 'now').mockReturnValue(timestamp);
-      const tempDir = tmpdir();
-      const baseName = urlToSafeBase(url, 'audio');
-      const audioFilePath = join(tempDir, `${baseName}.m4a`);
-      await writeFile(audioFilePath, 'fake audio', 'utf-8');
+      let audioFilePath = '';
 
       let capturedArgs: string[] = [];
       execFileMock.mockImplementation(
@@ -818,7 +1041,10 @@ today to pay our respects to MCP, which
           callback: (error: Error | null, result: { stdout: string; stderr: string }) => void
         ) => {
           capturedArgs = args;
-          callback(null, { stdout: '', stderr: '' });
+          audioFilePath = outputFile(args, 'm4a');
+          void writeFile(audioFilePath, 'fake audio', 'utf-8').then(() =>
+            callback(null, { stdout: '', stderr: '' })
+          );
         }
       );
 
@@ -832,7 +1058,6 @@ today to pay our respects to MCP, which
       expect(capturedArgs[rIdx + 1]).toBe('4M');
 
       await unlink(audioFilePath).catch(() => {});
-      dateSpy.mockRestore();
     });
 
     it('should cap the video length only when WHISPER_MAX_DURATION_SECONDS is set', async () => {
@@ -874,9 +1099,8 @@ today to pay our respects to MCP, which
 
     it('measures the downloaded audio with ffprobe when the platform reports no length', async () => {
       process.env.WHISPER_MAX_DURATION_SECONDS = '120';
-      const dateSpy = jest.spyOn(Date, 'now').mockReturnValue(1234567895);
       const reel = 'https://www.instagram.com/reel/abc123/';
-      const audioFilePath = join(tmpdir(), `${urlToSafeBase(reel, 'audio')}.m4a`);
+      let audioFilePath = '';
       const logger = { info: jest.fn(), error: jest.fn(), warn: jest.fn(), debug: jest.fn() };
       let probeArgs: string[] = [];
       const run = (probe: string | Error) => {
@@ -893,6 +1117,7 @@ today to pay our respects to MCP, which
               else callback(null, { stdout: probe, stderr: '' });
               return;
             }
+            audioFilePath = outputFile(args, 'm4a');
             void writeFile(audioFilePath, 'fake audio', 'utf-8').then(() =>
               callback(null, { stdout: '', stderr: '' })
             );
@@ -904,6 +1129,9 @@ today to pay our respects to MCP, which
       // Longer than the cap: the file is dropped and the caller sees "no audio".
       expect(await run('200.5\n')).toBeNull();
       expect(probeArgs[probeArgs.length - 1]).toBe(audioFilePath);
+      // The measured length is kept, so the next call answers too_long with no audio run (#107).
+      expect(youtube.measuredAudioSeconds(reel)).toBe(200.5);
+      youtube.resetMeasuredAudioSecondsForTests();
       await expect(access(audioFilePath, constants.F_OK)).rejects.toThrow();
       expect(logger.info).toHaveBeenCalledWith(
         { maxDuration: 120, duration: 200.5 },
@@ -922,11 +1150,32 @@ today to pay our respects to MCP, which
       // Whole seconds, like yt-dlp's own integer duration: a 120 s video whose audio
       // track runs a fraction longer is not over a 120 s cap.
       expect(await run('120.31\n')).toBe(audioFilePath);
+      await unlink(audioFilePath).catch(() => {});
 
       // Within the cap: the file is handed on.
       expect(await run('12.679\n')).toBe(audioFilePath);
+      // An unreadable length and a length within the cap are not kept.
+      expect(youtube.measuredAudioSeconds(reel)).toBeUndefined();
       await unlink(audioFilePath).catch(() => {});
-      dateSpy.mockRestore();
+    });
+
+    it('keeps at most 1000 measured lengths and drops the oldest first', () => {
+      for (let i = 0; i <= 1000; i++) youtube.noteMeasuredAudioSeconds(`https://x.test/${i}`, 200);
+
+      expect(youtube.measuredAudioSeconds('https://x.test/0')).toBeUndefined();
+      expect(youtube.measuredAudioSeconds('https://x.test/1')).toBe(200);
+      expect(youtube.measuredAudioSeconds('https://x.test/1000')).toBe(200);
+      youtube.resetMeasuredAudioSecondsForTests();
+    });
+
+    it('moves a measured length that is noted again to the newest place', () => {
+      for (let i = 0; i < 1000; i++) youtube.noteMeasuredAudioSeconds(`https://x.test/${i}`, 200);
+      youtube.noteMeasuredAudioSeconds('https://x.test/0', 300);
+      youtube.noteMeasuredAudioSeconds('https://x.test/1000', 200);
+
+      expect(youtube.measuredAudioSeconds('https://x.test/0')).toBe(300);
+      expect(youtube.measuredAudioSeconds('https://x.test/1')).toBeUndefined();
+      youtube.resetMeasuredAudioSecondsForTests();
     });
 
     it('reads the length even when the process cap is full', async () => {
@@ -934,24 +1183,26 @@ today to pay our respects to MCP, which
       process.env.WHISPER_MAX_DURATION_SECONDS = '120';
       process.env.YT_DLP_MAX_CONCURRENCY = '1';
       process.env.YT_DLP_MAX_QUEUE = '0';
-      const dateSpy = jest.spyOn(Date, 'now').mockReturnValue(1234567896);
       const reel = 'https://www.instagram.com/reel/busy1/';
-      const audioFilePath = join(tmpdir(), `${urlToSafeBase(reel, 'audio')}.m4a`);
+      let audioFilePath = '';
       const tick = () => new Promise((resolve) => setImmediate(resolve));
       const releases: Array<() => void> = [];
-      // The download's output, staged up front so releasing a slot stays synchronous.
-      await writeFile(audioFilePath, 'fake audio', 'utf-8');
 
       execFileMock.mockImplementation(
         (
           file: string,
-          _args: string[],
+          args: string[],
           _options: unknown,
           callback: (error: Error | null, result: { stdout: string; stderr: string }) => void
         ) => {
           if (file === 'ffprobe') {
             callback(null, { stdout: '12.679\n', stderr: '' });
             return;
+          }
+          // The download's output, written now so that releasing a slot stays synchronous.
+          if (args.includes('--output')) {
+            audioFilePath = outputFile(args, 'm4a');
+            writeFileSync(audioFilePath, 'fake audio', 'utf-8');
           }
           releases.push(() => callback(null, { stdout: '{"id":"busy1"}', stderr: '' }));
         }
@@ -973,7 +1224,6 @@ today to pay our respects to MCP, which
       await unlink(audioFilePath).catch(() => {});
       delete process.env.YT_DLP_MAX_CONCURRENCY;
       delete process.env.YT_DLP_MAX_QUEUE;
-      dateSpy.mockRestore();
     });
   });
 
@@ -1005,6 +1255,108 @@ today to pay our respects to MCP, which
       const result = await findSubtitleFile(basePath, tempDir);
 
       expect(result).toBeNull();
+    });
+  });
+
+  describe('supported extractors only (ADR 009)', () => {
+    afterEach(() => {
+      delete process.env.YT_DLP_EXTRA_ARGS;
+    });
+
+    const limitOf = (args: string[]) => args.slice(args.lastIndexOf('--use-extractors'));
+
+    it('limits every run to the extractors of the supported platforms, after YT_DLP_EXTRA_ARGS', () => {
+      process.env.YT_DLP_EXTRA_ARGS = '--use-extractors all';
+      const optionalArgs: string[] = [];
+      appendYtDlpEnvArgs(optionalArgs, {});
+      expect(optionalArgs.slice(-2)).toEqual(['--use-extractors', youtube.SUPPORTED_EXTRACTORS]);
+    });
+
+    it('allows an extractor family for each platform of ALLOWED_VIDEO_DOMAINS', () => {
+      const families = youtube.SUPPORTED_EXTRACTORS.split(',').map(
+        (r) => new RegExp(`^(?:${r})$`, 'i')
+      );
+      for (const domain of ALLOWED_VIDEO_DOMAINS) {
+        const platform = extractPlatformFromUrl(`https://${domain}/`);
+        expect([domain, platform, families.some((f) => f.test(platform))]).toEqual([
+          domain,
+          platform,
+          true,
+        ]);
+      }
+      // The generic extractor must never load (ADR 009).
+      expect(families.some((f) => f.test('generic'))).toBe(false);
+      // Names of the extractors that yt-dlp 2026.03.13 picks for the URL shapes that callers
+      // send (offline suitable() check, 2026-11-27). A rename in yt-dlp shows up here.
+      for (const name of [
+        'youtube',
+        'youtube:tab',
+        'youtube:search',
+        'twitter',
+        'instagram',
+        'instagram:story',
+        'tiktok',
+        'vm.tiktok',
+        'twitch:vod',
+        'twitch:clips',
+        'twitch:stream',
+        'vimeo',
+        'facebook',
+        'facebook:reel',
+        'bilibili',
+        'bilibilibangumi',
+        'vk',
+        'dailymotion',
+        'reddit',
+      ]) {
+        expect([name, families.some((f) => f.test(name))]).toEqual([name, true]);
+      }
+      for (const name of ['generic', 'peertube', 'web.archive:youtube']) {
+        expect([name, families.some((f) => f.test(name))]).toEqual([name, false]);
+      }
+    });
+
+    const runs: Array<[string, () => Promise<unknown>]> = [
+      ['metadata', () => fetchYtDlpJson('https://www.youtube.com/watch?v=dQw4w9WgXcQ')],
+      [
+        'track',
+        () => downloadSubtitles('https://www.youtube.com/watch?v=dQw4w9WgXcQ', 'official', 'en'),
+      ],
+      [
+        'playlist',
+        () =>
+          downloadPlaylistSubtitles('https://www.youtube.com/playlist?list=PLx', { lang: 'en' }),
+      ],
+      ['search', () => searchVideos('mcp', 3)],
+      ['audio', () => downloadAudio('https://www.youtube.com/watch?v=dQw4w9WgXcQ')],
+      ['frame', () => captureVideoFrame('https://www.youtube.com/watch?v=dQw4w9WgXcQ', 5)],
+    ];
+
+    it.each(runs)('passes the extractor limit to the %s run', async (_kind, run) => {
+      const seen: string[][] = [];
+      execFileMock.mockImplementation(
+        (
+          file: string,
+          args: string[],
+          _options: unknown,
+          callback: (error: Error | null) => void
+        ) => {
+          if (file === 'yt-dlp') seen.push(args);
+          const error = Object.assign(new Error('Command failed: yt-dlp'), {
+            code: 1,
+            stderr: 'ERROR: something we have never seen',
+          });
+          callback(error);
+        }
+      );
+      await run().catch(() => undefined);
+      expect(seen.length).toBeGreaterThan(0);
+      for (const args of seen) {
+        expect(limitOf(args).slice(0, 2)).toEqual([
+          '--use-extractors',
+          youtube.SUPPORTED_EXTRACTORS,
+        ]);
+      }
     });
   });
 
@@ -1074,6 +1426,8 @@ today to pay our respects to MCP, which
         'node',
         '--remote-components',
         'ejs:github',
+        '--use-extractors',
+        youtube.SUPPORTED_EXTRACTORS,
         'https://example.com',
       ]);
     });
@@ -1096,6 +1450,23 @@ today to pay our respects to MCP, which
       await unlink(writablePath).catch(() => {});
     });
 
+    it('gives each call its own copy when calls start in one millisecond', async () => {
+      const original = join(tmpdir(), 'cookies_same_ms.txt');
+      await writeFile(original, 'x', 'utf-8');
+      const dateSpy = jest.spyOn(Date, 'now').mockReturnValue(1234567890);
+
+      const [first, second] = await Promise.all([
+        copyCookiesFile(original),
+        copyCookiesFile(original),
+      ]);
+
+      expect(first.path).not.toBe(second.path);
+      await first.cleanup();
+      await second.cleanup();
+      await unlink(original).catch(() => {});
+      dateSpy.mockRestore();
+    });
+
     it('should copy to temp when cookies file is read-only and cleanup removes temp', async () => {
       const readOnlyPath = join(tmpdir(), 'cookies_readonly.txt');
       // A failed run of this case leaves the file read-only behind it.
@@ -1108,7 +1479,7 @@ today to pay our respects to MCP, which
 
       expect(path).not.toBe(readOnlyPath);
       expect(path).toContain(tmpdir());
-      expect(path).toMatch(/cookies_\d+_.*\.txt$/);
+      expect(path).toMatch(/cookies_[\w-]+\.txt$/);
       await expect(access(path, constants.F_OK)).resolves.toBeUndefined();
       await cleanup();
       await expect(access(path, constants.F_OK)).rejects.toThrow();
@@ -1130,6 +1501,8 @@ today to pay our respects to MCP, which
         '--quiet',
         '--proxy',
         'http://user:pass@proxy:8080',
+        '--use-extractors',
+        youtube.SUPPORTED_EXTRACTORS,
         'https://example.com',
       ]);
 
@@ -1139,6 +1512,8 @@ today to pay our respects to MCP, which
         '--skip-download',
         '--no-progress',
         '--quiet',
+        '--use-extractors',
+        youtube.SUPPORTED_EXTRACTORS,
         'https://example.com',
       ]);
     });
@@ -1908,6 +2283,21 @@ today to pay our respects to MCP, which
         'rate_limited',
       ],
       ['ERROR: [TikTok] 123: Your IP address is blocked from accessing this post', 'geo_blocked'],
+      ['ERROR: [youtube:tab] UCx: This channel does not have a videos tab', 'unavailable'],
+      // A run limited to SUPPORTED_EXTRACTORS (ADR 009) that meets a URL outside them.
+      ['ERROR: No suitable extractor (Generic) found for URL https://example.com/x', 'unavailable'],
+      ['ERROR: [youtube:tab] UCx: This channel does not have a shorts tab', 'unavailable'],
+      // Texts from the hosted service's logs, 2026-11 (#128). They matched nothing before.
+      [
+        'ERROR: [Instagram] DQx: The webpage request was redirected to the login page. You have exceeded the rate-limit for accessing posts anonymously.',
+        'rate_limited',
+      ],
+      [
+        "ERROR: [Instagram] DQx: This content isn't available to everyone: It can't be seen by certain audiences.",
+        'age_restricted',
+      ],
+      ['ERROR: [Instagram] DQx: There is no video in this post', 'unavailable'],
+      ['ERROR: [TikTok] 7300: Video not available, status code 10204', 'unavailable'],
     ];
 
     it.each(cases)('should classify %s as %s', (stderr, expected) => {
@@ -2521,6 +2911,32 @@ today to pay our respects to MCP, which
       expect(capturedArgs).toContain('--write-subs');
     });
 
+    it('gives each run its own folder when runs start in one millisecond', async () => {
+      const dateSpy = jest.spyOn(Date, 'now').mockReturnValue(1234567890);
+      const templates: string[] = [];
+      execFileMock.mockImplementation(
+        (
+          _file: string,
+          args: string[],
+          _opts: unknown,
+          cb: (err: null, o: string, e: string) => void
+        ) => {
+          templates.push(args[args.indexOf('--output') + 1]);
+          setImmediate(() => cb(null, '', ''));
+        }
+      );
+      const url = 'https://www.youtube.com/playlist?list=PLxxx';
+
+      await Promise.all([
+        downloadPlaylistSubtitles(url, { lang: 'en' }),
+        downloadPlaylistSubtitles(url, { lang: 'de' }),
+      ]);
+
+      expect(templates).toHaveLength(2);
+      expect(templates[0]).not.toBe(templates[1]);
+      dateSpy.mockRestore();
+    });
+
     it('should omit --ignore-errors when YT_DLP_PLAYLIST_IGNORE_ERRORS=0', async () => {
       process.env.YT_DLP_PLAYLIST_IGNORE_ERRORS = '0';
       let capturedArgs: string[] = [];
@@ -2561,6 +2977,13 @@ today to pay our respects to MCP, which
       await expect(
         downloadPlaylistSubtitles('https://www.youtube.com/playlist?list=PLxxx', { lang: 'en' })
       ).rejects.toMatchObject({ name: 'YtDlpError', reason: 'private' });
+    });
+
+    it('reports a channel without the requested tab as unavailable', async () => {
+      mockExecFileFailure('ERROR: [youtube:tab] UCx: This channel does not have a videos tab');
+      await expect(
+        downloadPlaylistSubtitles('https://www.youtube.com/@x/videos', { lang: 'en' })
+      ).rejects.toMatchObject({ name: 'YtDlpError', reason: 'unavailable' });
     });
 
     it('reports a cancelled queue that produced nothing and hit a limit as that limit', async () => {
@@ -2949,11 +3372,288 @@ today to pay our respects to MCP, which
         delete process.env.YT_DLP_VERBOSE_ON_ERROR;
       }
     });
+
+    describe('caption request counter (#105)', () => {
+      const playlistUrl = 'https://www.youtube.com/playlist?list=PLxxx';
+      const refused = 'ERROR: Unable to download video subtitles: HTTP Error 429';
+
+      /** The value of one series, or undefined when the series does not exist. */
+      const requests = async (path: string, outcome: string, platform = 'youtube') => {
+        const series = `subtitle_requests_total{platform="${platform}",path="${path}",outcome="${outcome}"`;
+        const line = (await renderPrometheus()).split('\n').find((l) => l.startsWith(series));
+        return line === undefined ? undefined : Number(line.split(' ').pop());
+      };
+
+      const snapshot = async () => ({
+        ok: await requests('playlist', 'ok'),
+        rateLimited: await requests('playlist', 'rate_limited'),
+        error: await requests('playlist', 'error'),
+        singleOk: await requests('yt_dlp', 'ok'),
+        singleRateLimited: await requests('yt_dlp', 'rate_limited'),
+        singleError: await requests('yt_dlp', 'error'),
+      });
+
+      /** The difference of each series against `before`. */
+      const spent = async (before: Awaited<ReturnType<typeof snapshot>>) => {
+        const after = await snapshot();
+        const diff = (k: keyof typeof before) => (after[k] ?? 0) - (before[k] ?? 0);
+        return {
+          ok: diff('ok'),
+          rateLimited: diff('rateLimited'),
+          error: diff('error'),
+          single: diff('singleOk') + diff('singleRateLimited') + diff('singleError'),
+        };
+      };
+
+      /** yt-dlp exits non-zero with this code and stderr. */
+      const exitWith = (code: number, stderr: string) =>
+        Object.assign(new Error('Command failed: yt-dlp'), { code, stderr });
+
+      it('gives the playlist path every outcome at zero before its first run', async () => {
+        // No other case in this file uses Bilibili, so the series cannot exist yet. A series
+        // that is born at 1 gives increase() no step, and the alert on it stays silent.
+        const bilibili = 'https://www.bilibili.com/list/1';
+        const outcomes = ['ok', 'rate_limited', 'error'];
+        for (const o of outcomes) expect(await requests('playlist', o, 'bilibili')).toBeUndefined();
+
+        mockExecFileFailure(refused);
+        await expect(downloadPlaylistSubtitles(bilibili, { lang: 'en' })).rejects.toMatchObject({
+          reason: 'rate_limited',
+        });
+
+        expect(await requests('playlist', 'ok', 'bilibili')).toBe(0);
+        expect(await requests('playlist', 'rate_limited', 'bilibili')).toBe(1);
+        expect(await requests('playlist', 'error', 'bilibili')).toBe(0);
+      });
+
+      it('counts each track that a run delivers as one answered request', async () => {
+        const before = await snapshot();
+        execFileMock.mockImplementation(
+          (
+            _file: string,
+            args: string[],
+            _options: unknown,
+            callback: (error: Error | null, result?: { stdout: string; stderr: string }) => void
+          ) => {
+            const dir = dirname(args[args.indexOf('--output') + 1]);
+            void Promise.all([
+              writeFile(join(dir, 'vid1.en.srt'), srtTrack),
+              writeFile(join(dir, 'vid2.en.srt'), srtTrack),
+            ]).then(() => callback(null, { stdout: '', stderr: '' }));
+          }
+        );
+
+        const results = await downloadPlaylistSubtitles(playlistUrl, { lang: 'en' });
+
+        expect(results).toHaveLength(2);
+        expect(await spent(before)).toEqual({ ok: 2, rateLimited: 0, error: 0, single: 0 });
+      });
+
+      it('counts a 429 as one refused request, and a run that the hold stops as none', async () => {
+        const before = await snapshot();
+        mockExecFileFailure(refused);
+
+        await expect(downloadPlaylistSubtitles(playlistUrl, { lang: 'en' })).rejects.toMatchObject({
+          reason: 'rate_limited',
+        });
+        expect(await spent(before)).toEqual({ ok: 0, rateLimited: 1, error: 0, single: 0 });
+
+        // The hold refuses the next run before yt-dlp starts, so no request leaves the server.
+        execFileMock.mockClear();
+        await expect(downloadPlaylistSubtitles(playlistUrl, { lang: 'en' })).rejects.toMatchObject({
+          reason: 'rate_limited',
+        });
+        expect(execFileMock).not.toHaveBeenCalled();
+        expect(await spent(before)).toEqual({ ok: 0, rateLimited: 1, error: 0, single: 0 });
+      });
+
+      it.each([
+        [
+          'yt-dlp cancelled the queue at maxItems',
+          () => failAfterWriting(cancelledAtMaxItems()),
+          { ok: 1, rateLimited: 0, error: 0, single: 0 },
+        ],
+        [
+          'the run got a 429 and the deadline stopped it',
+          () => failAfterWriting(killedAtDeadline(refused)),
+          { ok: 1, rateLimited: 1, error: 0, single: 0 },
+        ],
+        [
+          // The private video sent no caption request, and every other request was answered.
+          'one video of the run is private',
+          () => failAfterWriting(exitWith(1, 'ERROR: [youtube] abc: Private video')),
+          { ok: 1, rateLimited: 0, error: 0, single: 0 },
+        ],
+        [
+          'the run met a bot check and then stopped at maxItems',
+          () =>
+            failAfterWriting(
+              exitWith(101, "ERROR: [youtube] abc: Sign in to confirm you're not a bot")
+            ),
+          { ok: 1, rateLimited: 0, error: 1, single: 0 },
+        ],
+        [
+          'the deadline stopped the run',
+          () => failAfterWriting(killedAtDeadline()),
+          { ok: 1, rateLimited: 0, error: 1, single: 0 },
+        ],
+      ])('counts the tracks and the failure when %s', async (_case, mock, expected) => {
+        const before = await snapshot();
+        mock();
+
+        const results = await downloadPlaylistSubtitles(playlistUrl, { lang: 'en' });
+
+        expect(results.map((r) => r.videoId)).toEqual(['vid1']);
+        expect(await spent(before)).toEqual(expected);
+      });
+
+      it('counts a failed run that delivered nothing as one error', async () => {
+        const before = await snapshot();
+        mockExecFileFailure('ERROR: [youtube] abc: Private video');
+
+        await expect(downloadPlaylistSubtitles(playlistUrl, { lang: 'en' })).rejects.toMatchObject({
+          reason: 'private',
+        });
+        expect(await spent(before)).toEqual({ ok: 0, rateLimited: 0, error: 1, single: 0 });
+      });
+
+      it('counts no failure when yt-dlp stopped at maxItems before any track', async () => {
+        // For example, the first videos have no track in this language.
+        const before = await snapshot();
+        failAfterWriting(cancelledAtMaxItems(), {});
+
+        await expect(
+          downloadPlaylistSubtitles(playlistUrl, { lang: 'en', maxItems: 1 })
+        ).resolves.toEqual([]);
+        expect(await spent(before)).toEqual({ ok: 0, rateLimited: 0, error: 0, single: 0 });
+      });
+
+      it('counts no failure when the read fails after yt-dlp exited 0', async () => {
+        const before = await snapshot();
+        execFileMock.mockImplementation(
+          (
+            _file: string,
+            args: string[],
+            _options: unknown,
+            callback: (error: Error | null, result?: { stdout: string; stderr: string }) => void
+          ) => {
+            // The folder is gone, so the read of the results throws.
+            const dir = dirname(args[args.indexOf('--output') + 1]);
+            void rm(dir, { recursive: true, force: true }).then(() =>
+              callback(null, { stdout: '', stderr: '' })
+            );
+          }
+        );
+
+        await expect(downloadPlaylistSubtitles(playlistUrl, { lang: 'en' })).rejects.toMatchObject({
+          name: 'YtDlpError',
+        });
+        expect(execFileMock).toHaveBeenCalledTimes(1);
+        expect(await spent(before)).toEqual({ ok: 0, rateLimited: 0, error: 0, single: 0 });
+      });
+
+      it('counts the verbose replay as one more run', async () => {
+        process.env.YT_DLP_VERBOSE_ON_ERROR = '1';
+        const before = await snapshot();
+        let runs = 0;
+        execFileMock.mockImplementation(
+          (
+            _file: string,
+            args: string[],
+            _options: unknown,
+            callback: (error: Error | null, result?: { stdout: string; stderr: string }) => void
+          ) => {
+            runs += 1;
+            if (runs === 1) {
+              setImmediate(() => callback(exitWith(1, 'ERROR: [youtube] abc: Private video')));
+              return;
+            }
+            // The replay asks for every item again, and this time a track comes back.
+            const dir = dirname(args[args.indexOf('--output') + 1]);
+            void writeFile(join(dir, 'vid1.en.srt'), srtTrack).then(() =>
+              callback(null, { stdout: '', stderr: '' })
+            );
+          }
+        );
+        try {
+          await expect(
+            downloadPlaylistSubtitles(playlistUrl, { lang: 'en' })
+          ).rejects.toMatchObject({ reason: 'private' });
+          expect(runs).toBe(2);
+          expect(await spent(before)).toEqual({ ok: 1, rateLimited: 0, error: 1, single: 0 });
+        } finally {
+          delete process.env.YT_DLP_VERBOSE_ON_ERROR;
+        }
+      });
+    });
   });
 
   describe('captureVideoFrame', () => {
     const url = 'https://www.youtube.com/watch?v=frame123';
     type ExecCallback = (error: Error | null, result?: { stdout: string; stderr: string }) => void;
+    type Run = (args: string[], callback: ExecCallback) => void;
+
+    const isLookup = ([file, args]: unknown[]) =>
+      file === 'yt-dlp' && !(args as string[]).includes('--download-sections');
+    const lookups = () => execFileMock.mock.calls.filter(isLookup).length;
+    const sections = () =>
+      execFileMock.mock.calls.filter(([, args]) =>
+        (args as string[]).includes('--download-sections')
+      ).length;
+    const makeLogger = () => ({
+      info: jest.fn(),
+      error: jest.fn(),
+      warn: jest.fn(),
+      debug: jest.fn(),
+    });
+    const noImageLines = (warn: jest.Mock) =>
+      (warn.mock.calls as Array<[Record<string, unknown>, string]>).filter(
+        ([, msg]) => msg === 'Frame capture produced no image'
+      );
+
+    // yt-dlp prints the format line with the spacing of Python json.dumps.
+    const formatLine =
+      '{"format_id": "18", "protocol": "https", "ext": "mp4", "vcodec": "avc1.42001E"}';
+    // A real stream URL holds a signature and the IP address of the server.
+    const signedUrl = 'https://cdn.example/stream.mp4?ip=203.0.113.9&sig=abc';
+    const exitOk: Run = (_args, callback) => callback(null, { stdout: '', stderr: '' });
+    const writeFrame: Run = (args, callback) =>
+      void writeFile(args[args.length - 1], 'jpeg').then(() => exitOk(args, callback));
+    const writeClip: Run = (args, callback) =>
+      void writeFile(
+        args[args.indexOf('--output') + 1].replace('%(ext)s', 'mp4'),
+        'fake clip'
+      ).then(() => exitOk(args, callback));
+
+    const noStream: Run = (_args, callback) =>
+      callback(
+        Object.assign(new Error('Command failed: ffmpeg'), {
+          code: 1,
+          stderr: 'Output file #0 does not contain any stream',
+        })
+      );
+
+    /**
+     * Sends each run of a frame call to its stage. By default, each stage does what #90 saw in
+     * production. The lookup prints the format and a signed URL. The direct read exits 0 and
+     * writes no frame. The section download writes a clip of 9 bytes. The clip read finds no stream.
+     */
+    function mockFrameRuns({
+      lookup = `vid123\n212\n${formatLine}\n${signedUrl}\n`,
+      directRead = exitOk,
+      section = writeClip,
+      clipRead = noStream,
+    }: { lookup?: string | Run; directRead?: Run; section?: Run; clipRead?: Run } = {}) {
+      execFileMock.mockImplementation(
+        (file: string, args: string[], _options: unknown, callback: ExecCallback) => {
+          if (file === 'yt-dlp' && args.includes('--download-sections')) section(args, callback);
+          else if (file === 'yt-dlp' && typeof lookup !== 'string') lookup(args, callback);
+          else if (file === 'yt-dlp') callback(null, { stdout: lookup as string, stderr: '' });
+          else if (args[args.indexOf('-i') + 1].startsWith('https://')) directRead(args, callback);
+          else clipRead(args, callback);
+        }
+      );
+    }
 
     beforeEach(() => {
       jest.clearAllMocks();
@@ -2964,9 +3664,6 @@ today to pay our respects to MCP, which
     });
 
     it('should capture frame via direct stream URL with -ss seek', async () => {
-      const timestamp = 1700000001000;
-      const dateSpy = jest.spyOn(Date, 'now').mockReturnValue(timestamp);
-      const outputPath = join(tmpdir(), `${urlToSafeBase(url, 'frame')}.jpg`);
       const frameBytes = Buffer.from('fake-jpeg-bytes');
       const ffmpegCalls: string[][] = [];
 
@@ -2980,7 +3677,7 @@ today to pay our respects to MCP, which
             return;
           }
           ffmpegCalls.push(args);
-          void writeFile(outputPath, frameBytes).then(() =>
+          void writeFile(args[args.length - 1], frameBytes).then(() =>
             callback(null, { stdout: '', stderr: '' })
           );
         }
@@ -3004,9 +3701,11 @@ today to pay our respects to MCP, which
       expect(args[args.indexOf('-i') + 1]).toBe('https://cdn.example/stream.mp4');
       expect(args[args.indexOf('-q:v') + 1]).toBe('4');
       expect(args).toContain('scale=min(iw\\,1280):-2');
+      const outputPath = args[args.length - 1];
+      expect(outputPath.startsWith(join(tmpdir(), 'frame_'))).toBe(true);
+      expect(outputPath).toMatch(/\.jpg$/);
       // output file is consumed and removed
       await expect(access(outputPath, constants.F_OK)).rejects.toThrow();
-      dateSpy.mockRestore();
     });
 
     it('should return timestamp_beyond_duration without running ffmpeg', async () => {
@@ -3031,19 +3730,18 @@ today to pay our respects to MCP, which
     });
 
     it('should fall back to section download when direct capture fails', async () => {
-      const timestamp = 1700000002000;
-      const dateSpy = jest.spyOn(Date, 'now').mockReturnValue(timestamp);
-      const outputPath = join(tmpdir(), `${urlToSafeBase(url, 'frame')}.png`);
-      const clipPath = join(tmpdir(), `${urlToSafeBase(url, 'frame_clip')}.mp4`);
       const frameBytes = Buffer.from('fake-png-bytes');
       let ffmpegCallCount = 0;
       let sectionArgs: string[] = [];
+      let clipPath = '';
+      let outputPath = '';
 
       execFileMock.mockImplementation(
         (file: string, args: string[], _options: unknown, callback: ExecCallback) => {
           if (file === 'yt-dlp') {
             if (args.includes('--download-sections')) {
               sectionArgs = args;
+              clipPath = args[args.indexOf('--output') + 1].replace('%(ext)s', 'mp4');
               void writeFile(clipPath, 'fake clip').then(() =>
                 callback(null, { stdout: '', stderr: '' })
               );
@@ -3060,6 +3758,7 @@ today to pay our respects to MCP, which
             callback(new Error('ffmpeg: connection refused'));
             return;
           }
+          outputPath = args[args.length - 1];
           void writeFile(outputPath, frameBytes).then(() =>
             callback(null, { stdout: '', stderr: '' })
           );
@@ -3079,9 +3778,11 @@ today to pay our respects to MCP, which
         'ffmpeg_i:-rw_timeout 15000000'
       );
       expect(sectionArgs[sectionArgs.indexOf('--download-sections') + 1]).toBe('*10-12');
+      expect(outputPath.startsWith(join(tmpdir(), 'frame_'))).toBe(true);
+      expect(outputPath).toMatch(/\.png$/);
+      expect(clipPath.startsWith(join(tmpdir(), 'frame_clip_'))).toBe(true);
       // clip is cleaned up
       await expect(access(clipPath, constants.F_OK)).rejects.toThrow();
-      dateSpy.mockRestore();
     });
 
     it('should spend one budget across every stage and kill ffmpeg outright', async () => {
@@ -3125,15 +3826,16 @@ today to pay our respects to MCP, which
       dateSpy.mockRestore();
     });
 
-    it('should answer timeout when the clip read is what used up the budget', async () => {
+    it('should answer timeout, and log no no-image line, when the clip read used up the budget', async () => {
       process.env.YT_DLP_FRAME_TIMEOUT = '1000';
+      const logger = makeLogger();
       let now = 1700000005000;
       const dateSpy = jest.spyOn(Date, 'now').mockImplementation(() => now);
-      const clipPath = join(tmpdir(), `${urlToSafeBase(url, 'frame_clip')}.mp4`);
       let ffmpegCalls = 0;
       execFileMock.mockImplementation(
         (file: string, args: string[], _options: unknown, callback: ExecCallback) => {
           if (file === 'yt-dlp' && args.includes('--download-sections')) {
+            const clipPath = args[args.indexOf('--output') + 1].replace('%(ext)s', 'mp4');
             void writeFile(clipPath, 'fake clip').then(() =>
               callback(null, { stdout: '', stderr: '' })
             );
@@ -3150,11 +3852,13 @@ today to pay our respects to MCP, which
       );
 
       try {
-        await expect(captureVideoFrame(url, 10)).rejects.toMatchObject({
+        await expect(captureVideoFrame(url, 10, {}, logger as any)).rejects.toMatchObject({
           name: 'YtDlpError',
           reason: 'timeout',
         });
         expect(ffmpegCalls).toBe(2);
+        // The no-image line pairs with the 404 answer, so a timeout must not log it.
+        expect(noImageLines(logger.warn)).toHaveLength(0);
       } finally {
         dateSpy.mockRestore();
       }
@@ -3162,28 +3866,22 @@ today to pay our respects to MCP, which
 
     it('should set no timeout at all when the frame budget is 0', async () => {
       process.env.YT_DLP_FRAME_TIMEOUT = '0';
-      const dateSpy = jest.spyOn(Date, 'now').mockReturnValue(1700000006000);
-      const outputPath = join(tmpdir(), `${urlToSafeBase(url, 'frame')}.jpg`);
       const timeouts: unknown[] = [];
       execFileMock.mockImplementation(
-        (file: string, _args: string[], options: { timeout?: number }, callback: ExecCallback) => {
+        (file: string, args: string[], options: { timeout?: number }, callback: ExecCallback) => {
           timeouts.push(options.timeout);
           if (file === 'yt-dlp') {
             callback(null, { stdout: 'vid123\n212\nhttps://cdn.example/stream.mp4\n', stderr: '' });
             return;
           }
-          void writeFile(outputPath, Buffer.from('jpeg')).then(() =>
+          void writeFile(args[args.length - 1], Buffer.from('jpeg')).then(() =>
             callback(null, { stdout: '', stderr: '' })
           );
         }
       );
 
-      try {
-        await expect(captureVideoFrame(url, 10)).resolves.toMatchObject({ ok: true });
-        expect(timeouts).toEqual([undefined, undefined]);
-      } finally {
-        dateSpy.mockRestore();
-      }
+      await expect(captureVideoFrame(url, 10)).resolves.toMatchObject({ ok: true });
+      expect(timeouts).toEqual([undefined, undefined]);
     });
 
     it('should return capture_failed when all attempts fail', async () => {
@@ -3209,6 +3907,632 @@ today to pay our respects to MCP, which
       } else {
         throw new Error(`Expected capture_failed outcome, got ${JSON.stringify(outcome)}`);
       }
+    });
+
+    it('asks for H.264 first and for a stream that is not HLS next, in both yt-dlp runs (#116)', async () => {
+      // yt-dlp ranks VP9 and AV1 above H.264. The ffmpeg of the image finds no video stream
+      // in the HLS VP9 formats of YouTube. The choices were checked with yt-dlp 2026.03.13 on
+      // local info files (2026-11-12): 230 over 605, and https webm VP9 over 605 without H.264.
+      mockFrameRuns();
+
+      await captureVideoFrame(url, 10, { width: 640 });
+
+      const selector = [
+        "bv*[width<=?640][vcodec~='^(avc|h264)']",
+        'bv*[width<=?640][protocol!*=m3u8][ext=mp4]',
+        'bv*[width<=?640][protocol!*=m3u8]',
+        'bv*[width<=?640]',
+        'bv*',
+        'b',
+      ].join('/');
+      const selectors = execFileMock.mock.calls
+        .filter(([file]) => file === 'yt-dlp')
+        .map(([, args]) => (args as string[])[(args as string[]).indexOf('-f') + 1]);
+      expect(selectors).toEqual([selector, selector]);
+    });
+
+    describe('stream lookup reuse', () => {
+      const lookupOut = { stdout: 'vid123\n212\nhttps://cdn.example/stream.mp4\n', stderr: '' };
+      const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+      async function streamCount(metric: string): Promise<number> {
+        const line = (await renderPrometheus())
+          .split('\n')
+          .find((l) => l.startsWith(`${metric}{kind="stream"`));
+        return line ? Number(line.split(' ').pop()) : 0;
+      }
+
+      /**
+       * Every run gives a frame by default. A read of a stream URL answers through `directRead`,
+       * and a lookup answers through `lookup`.
+       */
+      function mockRuns(
+        directRead: (answer: (fail: boolean) => void) => void = (answer) => answer(false),
+        lookup: (answer: () => void) => void = (answer) => answer()
+      ) {
+        mockFrameRuns({
+          lookup: (_args, callback) => lookup(() => callback(null, lookupOut)),
+          directRead: (args, callback) =>
+            directRead((fail) =>
+              fail
+                ? callback(Object.assign(new Error('Server returned 403 Forbidden'), { code: 1 }))
+                : writeFrame(args, callback)
+            ),
+          clipRead: writeFrame,
+        });
+      }
+
+      it('runs one lookup for frames of one video and width, and counts a miss, then hits', async () => {
+        mockRuns();
+        const misses = await streamCount('cache_misses_total');
+        const hits = await streamCount('cache_hits_total');
+
+        await expect(captureVideoFrame(url, 10)).resolves.toMatchObject({ ok: true });
+        await expect(captureVideoFrame(url, 20)).resolves.toMatchObject({ ok: true });
+        // A timestamp past the end gets the same answer from the reused lookup.
+        await expect(captureVideoFrame(url, 500)).resolves.toMatchObject({
+          ok: false,
+          reason: 'timestamp_beyond_duration',
+          durationSeconds: 212,
+        });
+
+        expect(lookups()).toBe(1);
+        expect(await streamCount('cache_misses_total')).toBe(misses + 1);
+        expect(await streamCount('cache_hits_total')).toBe(hits + 2);
+      });
+
+      it('lets frames that run at the same time wait for one lookup', async () => {
+        const held: Array<() => void> = [];
+        mockRuns(undefined, (answer) => held.push(answer));
+
+        const frames = Promise.allSettled([10, 20, 30].map((t) => captureVideoFrame(url, t)));
+        try {
+          await tick();
+          expect(lookups()).toBe(1);
+        } finally {
+          // Answer every held lookup also when the test fails, so that no process slot stays taken.
+          for (const answer of held.splice(0)) answer();
+          await frames;
+        }
+        for (const outcome of await frames) {
+          expect(outcome).toMatchObject({ status: 'fulfilled', value: { ok: true } });
+        }
+      });
+
+      it('runs a new lookup 5 minutes after the last one started', async () => {
+        let now = 1_700_000_200_000;
+        const dateSpy = jest.spyOn(Date, 'now').mockImplementation(() => now);
+        mockRuns();
+        try {
+          await expect(captureVideoFrame(url, 10)).resolves.toMatchObject({ ok: true });
+          now += 5 * 60_000 - 1;
+          await expect(captureVideoFrame(url, 20)).resolves.toMatchObject({ ok: true });
+          expect(lookups()).toBe(1);
+          now += 2;
+          await expect(captureVideoFrame(url, 30)).resolves.toMatchObject({ ok: true });
+          expect(lookups()).toBe(2);
+        } finally {
+          dateSpy.mockRestore();
+        }
+      });
+
+      it('counts the 5 minutes from the start of a lookup, not from its end', async () => {
+        // The budget would end the call while the clock moves. This test is about the lookup.
+        process.env.YT_DLP_FRAME_TIMEOUT = '0';
+        let now = 1_700_000_500_000;
+        const dateSpy = jest.spyOn(Date, 'now').mockImplementation(() => now);
+        const held: Array<() => void> = [];
+        mockRuns(undefined, (answer) => held.push(answer));
+        try {
+          const first = captureVideoFrame(url, 10);
+          await tick();
+          now += 4 * 60_000;
+          for (const answer of held.splice(0)) answer();
+          await expect(first).resolves.toMatchObject({ ok: true });
+
+          now += 60_000 - 1;
+          await expect(captureVideoFrame(url, 20)).resolves.toMatchObject({ ok: true });
+          expect(lookups()).toBe(1);
+          now += 2;
+          mockRuns();
+          await expect(captureVideoFrame(url, 30)).resolves.toMatchObject({ ok: true });
+          expect(lookups()).toBe(2);
+        } finally {
+          for (const answer of held.splice(0)) answer();
+          dateSpy.mockRestore();
+        }
+      });
+
+      it('removes an expired lookup of another video at the next miss', async () => {
+        let now = 1_700_000_600_000;
+        const dateSpy = jest.spyOn(Date, 'now').mockImplementation(() => now);
+        mockRuns();
+        try {
+          await expect(captureVideoFrame(url, 10)).resolves.toMatchObject({ ok: true });
+          await expect(captureVideoFrame(`${url}other`, 10)).resolves.toMatchObject({ ok: true });
+          expect(streamLookupCountForTests()).toBe(2);
+
+          now += 5 * 60_000;
+          await expect(captureVideoFrame(`${url}third`, 10)).resolves.toMatchObject({ ok: true });
+
+          expect(streamLookupCountForTests()).toBe(1);
+        } finally {
+          dateSpy.mockRestore();
+        }
+      });
+
+      it('runs a lookup of its own for another width', async () => {
+        mockRuns();
+
+        for (const [timestamp, width] of [
+          [10, 1280],
+          [20, 1280],
+          [30, 640],
+        ]) {
+          await expect(captureVideoFrame(url, timestamp, { width })).resolves.toMatchObject({
+            ok: true,
+          });
+        }
+
+        const selectors = execFileMock.mock.calls
+          .filter(isLookup)
+          .map(([, args]) => (args as string[])[(args as string[]).indexOf('-f') + 1]);
+        expect(selectors).toEqual([
+          expect.stringContaining('width<=?1280'),
+          expect.stringContaining('width<=?640'),
+        ]);
+      });
+
+      it('keeps no failed or empty lookup', async () => {
+        mockExecFileFailure('ERROR: [youtube] x: Private video');
+        await expect(captureVideoFrame(url, 10)).rejects.toMatchObject({ reason: 'private' });
+        // A failure of no known class gives no stream info, so the lookup is empty.
+        mockExecFileFailure('ERROR: something we have never seen');
+        await expect(captureVideoFrame(url, 10)).resolves.toMatchObject({
+          ok: false,
+          reason: 'capture_failed',
+        });
+        mockRuns();
+        await expect(captureVideoFrame(url, 10)).resolves.toMatchObject({ ok: true });
+        await expect(captureVideoFrame(url, 20)).resolves.toMatchObject({ ok: true });
+
+        expect(lookups()).toBe(3);
+      });
+
+      it('drops a reused lookup whose stream gives no frame, and takes the section download without a new lookup', async () => {
+        let failing = false;
+        mockRuns((answer) => answer(failing));
+
+        await expect(captureVideoFrame(url, 10)).resolves.toMatchObject({ ok: true });
+        failing = true;
+        await expect(captureVideoFrame(url, 20)).resolves.toMatchObject({ ok: true });
+        expect(lookups()).toBe(1);
+        expect(sections()).toBe(1);
+        failing = false;
+        await expect(captureVideoFrame(url, 30)).resolves.toMatchObject({ ok: true });
+        expect(lookups()).toBe(2);
+      });
+
+      it.each([
+        ['Private video', 'private'],
+        ['Video unavailable', 'unavailable'],
+        ['The uploader has not made this video available in your country', 'geo_blocked'],
+        ['Sign in to confirm your age', 'age_restricted'],
+      ])(
+        'answers the exact class when a reused lookup stopped working and the section download says: %s',
+        async (refusal, reason) => {
+          mockRuns();
+          await expect(captureVideoFrame(url, 10)).resolves.toMatchObject({ ok: true });
+
+          // This call runs no lookup, so only the section download can name the failure.
+          mockExecFileFailure(`ERROR: [youtube] x: ${refusal}`);
+          await expect(captureVideoFrame(url, 20)).rejects.toMatchObject({
+            name: 'YtDlpError',
+            reason,
+          });
+          expect(lookups()).toBe(1);
+          expect(sections()).toBe(1);
+
+          mockRuns();
+          await expect(captureVideoFrame(url, 30)).resolves.toMatchObject({ ok: true });
+          expect(lookups()).toBe(2);
+        }
+      );
+
+      it('uses a clip that exists although the section download failed with a known class', async () => {
+        execFileMock.mockImplementation(
+          (file: string, args: string[], _options: unknown, callback: ExecCallback) => {
+            if (args.includes('--download-sections')) {
+              const clip = args[args.indexOf('--output') + 1].replace('%(ext)s', 'mp4');
+              void writeFile(clip, 'fake clip').then(() =>
+                callback(Object.assign(new Error('ERROR: Video unavailable'), { code: 1 }))
+              );
+            } else if (file === 'yt-dlp') {
+              callback(null, lookupOut);
+            } else if (args[args.indexOf('-i') + 1].startsWith('https://')) {
+              callback(Object.assign(new Error('Server returned 403 Forbidden'), { code: 1 }));
+            } else {
+              void writeFile(args[args.length - 1], 'jpeg').then(() =>
+                callback(null, { stdout: '', stderr: '' })
+              );
+            }
+          }
+        );
+
+        await expect(captureVideoFrame(url, 10)).resolves.toMatchObject({ ok: true });
+      });
+
+      it('keeps a lookup when the server refuses a direct read before ffmpeg starts', async () => {
+        process.env.YT_DLP_MAX_CONCURRENCY = '1';
+        process.env.YT_DLP_MAX_QUEUE = '0';
+        const reads: Array<(fail: boolean) => void> = [];
+        let holdReads = true;
+        mockRuns((answer) => (holdReads ? reads.push(answer) : answer(false)));
+
+        const first = captureVideoFrame(url, 10);
+        try {
+          // The read of the first call holds the only process slot.
+          await tick();
+          await expect(captureVideoFrame(url, 20)).rejects.toMatchObject({
+            name: 'ServerBusyError',
+          });
+        } finally {
+          holdReads = false;
+          for (const answer of reads.splice(0)) answer(false);
+          await first;
+          delete process.env.YT_DLP_MAX_CONCURRENCY;
+          delete process.env.YT_DLP_MAX_QUEUE;
+        }
+
+        await expect(captureVideoFrame(url, 30)).resolves.toMatchObject({ ok: true });
+        expect(lookups()).toBe(1);
+      });
+
+      it('keeps a lookup that answers a timestamp beyond the end of the video', async () => {
+        mockRuns();
+
+        await expect(captureVideoFrame(url, 500)).resolves.toMatchObject({
+          ok: false,
+          reason: 'timestamp_beyond_duration',
+        });
+        await expect(captureVideoFrame(url, 10)).resolves.toMatchObject({ ok: true });
+
+        expect(lookups()).toBe(1);
+      });
+
+      describe('cookies copy', () => {
+        const original = join(tmpdir(), 'cookies_stream_lookup.txt');
+        const cookiesOf = (args: string[]) => args[args.indexOf('--cookies') + 1];
+        const ytDlpRuns = () =>
+          execFileMock.mock.calls
+            .filter(([file]) => file === 'yt-dlp')
+            .map(([, a]) => a as string[]);
+
+        beforeEach(async () => {
+          await writeFile(original, '# Netscape\n');
+          process.env.COOKIES_FILE_PATH = original;
+        });
+
+        afterEach(async () => {
+          delete process.env.COOKIES_FILE_PATH;
+          await unlink(original).catch(() => {});
+        });
+
+        it('makes no copy for a hit whose direct read gives a frame', async () => {
+          mockRuns();
+          await expect(captureVideoFrame(url, 10)).resolves.toMatchObject({ ok: true });
+
+          // A copy of a missing file fails the call, so this call must not try to make one.
+          await unlink(original);
+          await expect(captureVideoFrame(url, 20)).resolves.toMatchObject({ ok: true });
+
+          expect(lookups()).toBe(1);
+        });
+
+        it('makes a copy for a hit that falls back to the section download, and deletes it', async () => {
+          let failing = false;
+          mockRuns((answer) => answer(failing));
+          await expect(captureVideoFrame(url, 10)).resolves.toMatchObject({ ok: true });
+          failing = true;
+          await expect(captureVideoFrame(url, 20)).resolves.toMatchObject({ ok: true });
+
+          const [lookupRun, sectionRun] = ytDlpRuns();
+          expect(sectionRun).toContain('--download-sections');
+          expect(sectionRun).toContain('--cookies');
+          expect(cookiesOf(sectionRun)).not.toBe(original);
+          expect(cookiesOf(sectionRun)).not.toBe(cookiesOf(lookupRun));
+          await expect(access(cookiesOf(sectionRun), constants.F_OK)).rejects.toThrow();
+        });
+
+        it('shares one copy between the lookup and the section download of a call', async () => {
+          mockRuns((answer) => answer(true));
+          await expect(captureVideoFrame(url, 10)).resolves.toMatchObject({ ok: true });
+
+          const [lookupRun, sectionRun] = ytDlpRuns();
+          expect(sectionRun).toContain('--download-sections');
+          expect(cookiesOf(lookupRun)).not.toBe(original);
+          expect(cookiesOf(sectionRun)).toBe(cookiesOf(lookupRun));
+          await expect(access(cookiesOf(lookupRun), constants.F_OK)).rejects.toThrow();
+        });
+      });
+
+      it('does not let a late read failure drop a newer lookup', async () => {
+        const reads: Array<(fail: boolean) => void> = [];
+        mockRuns((answer) => {
+          reads.push(answer);
+        });
+
+        const frames: Array<Promise<unknown>> = [];
+        try {
+          // A and B share the first lookup, and both reads wait.
+          frames.push(captureVideoFrame(url, 10), captureVideoFrame(url, 20));
+          await tick();
+          // The read of A fails: A drops the first lookup and takes the section download.
+          reads.shift()?.(true);
+          await expect(frames[0]).resolves.toMatchObject({ ok: true });
+          // C runs the second lookup, and its read waits.
+          frames.push(captureVideoFrame(url, 30));
+          await tick();
+          // The read of B, from the first lookup, fails late. The second lookup must stay.
+          reads.shift()?.(true);
+          await expect(frames[1]).resolves.toMatchObject({ ok: true });
+          frames.push(captureVideoFrame(url, 40));
+          await tick();
+
+          expect(lookups()).toBe(2);
+        } finally {
+          while (reads.length > 0) reads.shift()?.(false);
+          await Promise.allSettled(frames);
+        }
+      });
+
+      it('gives each call its own frame and clip files when calls that share a lookup fall back together', async () => {
+        // Calls that wait on one lookup resume together. If their direct reads fail, as each read
+        // on TikTok and Bilibili does, they start the section download in the same millisecond.
+        // Names from the URL and the millisecond alone gave them one clip file.
+        let now = 1_700_000_400_000;
+        const dateSpy = jest.spyOn(Date, 'now').mockImplementation(() => now);
+        mockRuns((answer) => answer(true));
+        const argsOf = (file: string) =>
+          execFileMock.mock.calls.filter(([f]) => f === file).map(([, args]) => args as string[]);
+        try {
+          const first = captureVideoFrame(url, 10);
+          now += 1;
+          // These two also start in the same millisecond.
+          const outcomes = await Promise.allSettled([
+            first,
+            captureVideoFrame(url, 20),
+            captureVideoFrame(url, 30),
+          ]);
+
+          expect(lookups()).toBe(1);
+          const clips = argsOf('yt-dlp')
+            .filter((args) => args.includes('--download-sections'))
+            .map((args) => args[args.indexOf('--output') + 1]);
+          expect(new Set(clips).size).toBe(3);
+          const frameFiles = argsOf('ffmpeg').map((args) => args[args.length - 1]);
+          expect(new Set(frameFiles).size).toBe(3);
+          for (const outcome of outcomes) {
+            expect(outcome).toMatchObject({ status: 'fulfilled', value: { ok: true } });
+          }
+        } finally {
+          dateSpy.mockRestore();
+        }
+      });
+    });
+
+    describe('log line when no frame comes', () => {
+      const chosenFormat = {
+        format_id: '18',
+        protocol: 'https',
+        ext: 'mp4',
+        vcodec: 'avc1.42001E',
+      };
+      // Matches a URL, or the host or the IP of the stream. It does not match the text http,
+      // because https is a value of the protocol field.
+      const anyUrl = /:\/\/|cdn\.example|203\.0\.113/;
+      it('should log the chosen format and the clip, and no URL, when no frame comes', async () => {
+        const logger = makeLogger();
+        mockFrameRuns();
+
+        await expect(captureVideoFrame(url, 10, {}, logger as any)).resolves.toMatchObject({
+          ok: false,
+          reason: 'capture_failed',
+        });
+
+        const lines = noImageLines(logger.warn);
+        expect(lines).toHaveLength(1);
+        expect(JSON.stringify(lines[0])).not.toMatch(anyUrl);
+        expect(lines[0][0]).toEqual({
+          streamFormat: chosenFormat,
+          streamUrlCount: 1,
+          clip: { ext: 'mp4', bytes: 9 },
+        });
+        // The parse reads the format from the line after the duration.
+        const lookupArgs = execFileMock.mock.calls[0][1] as string[];
+        expect(lookupArgs.filter((_, i) => lookupArgs[i - 1] === '--print')).toEqual([
+          'id',
+          'duration',
+          '%(.{format_id,protocol,ext,vcodec})j',
+          'urls',
+        ]);
+        // No extra run: the format comes from the lookup, and the clip facts from the file.
+        expect(execFileMock.mock.calls.map(([file]: unknown[]) => file)).toEqual([
+          'yt-dlp',
+          'ffmpeg',
+          'yt-dlp',
+          'ffmpeg',
+        ]);
+      });
+
+      it('should log that there was no clip, and no URL, when the section download leaves none', async () => {
+        const logger = makeLogger();
+        mockFrameRuns({
+          // Two stream URLs, so a count that is always 1 for a lookup fails this test.
+          lookup: `vid123\n212\n${formatLine}\n${signedUrl}\n${signedUrl}&n=2\n`,
+          // Like a real failed read, the error names the stream URL.
+          directRead: (_args, callback) =>
+            callback(
+              Object.assign(
+                new Error(`Command failed: ffmpeg -ss 10 -i ${signedUrl}\nServer returned 403`),
+                { code: 1 }
+              )
+            ),
+          section: exitOk,
+        });
+
+        await expect(captureVideoFrame(url, 10, {}, logger as any)).resolves.toMatchObject({
+          ok: false,
+          reason: 'capture_failed',
+        });
+
+        const lines = noImageLines(logger.warn);
+        expect(lines).toHaveLength(1);
+        expect(JSON.stringify(lines[0])).not.toMatch(anyUrl);
+        expect(lines[0][0]).toEqual({ streamFormat: chosenFormat, streamUrlCount: 2, clip: null });
+      });
+
+      it.each([
+        ['a URL', 'http://user:s3cret@proxy.example:8080'],
+        ['a value with no scheme', 'user:s3cret@proxy.example:8080'],
+      ])(
+        'should keep the stream URL and the proxy out of every line of a failed call, with %s as proxy',
+        async (_name, proxy) => {
+          process.env.YT_DLP_PROXY = proxy;
+          const logger = makeLogger();
+          mockFrameRuns({
+            // Like a real failed read: Node puts the command line into `message` and `cmd`, and
+            // ffmpeg names its input in stderr.
+            directRead: (args, callback) => {
+              const cmd = `ffmpeg ${args.join(' ')}`;
+              const stderr = `${args[args.indexOf('-i') + 1]}: Server returned 403 Forbidden`;
+              callback(
+                Object.assign(new Error(`Command failed: ${cmd}\n${stderr}`), {
+                  code: 1,
+                  cmd,
+                  stderr,
+                })
+              );
+            },
+            section: exitOk,
+          });
+
+          await expect(captureVideoFrame(url, 10, {}, logger as any)).resolves.toMatchObject({
+            ok: false,
+            reason: 'capture_failed',
+          });
+
+          const lines = [logger.debug, logger.info, logger.warn, logger.error].flatMap(
+            (log) => log.mock.calls as Array<[Record<string, unknown>, string]>
+          );
+          expect(JSON.stringify(lines)).not.toMatch(anyUrl);
+          expect(JSON.stringify(lines)).not.toMatch(/s3cret/);
+          // The mask keeps the rest of the text, so the lines still say what failed.
+          const fieldsOf = (msg: string) => lines.find(([, m]) => m === msg)?.[0];
+          expect(
+            fieldsOf('Direct stream frame capture failed, trying section download fallback')?.error
+          ).toContain('Server returned 403 Forbidden');
+          const errorLine = fieldsOf('Error capturing video frame');
+          expect(errorLine?.error).toContain('Server returned 403 Forbidden');
+          expect(errorLine?.stderr).toBe('<url> Server returned 403 Forbidden');
+          expect(errorLine?.cmd).toContain('-http_proxy <proxy> -ss 10 -i <url> ');
+        }
+      );
+
+      it('should keep the page URL in the cmd of a failed yt-dlp run', async () => {
+        // Operator tooling reads this field to hash the video address, so the mask stays away.
+        const logger = makeLogger();
+        mockFrameRuns({
+          section: (args, callback) =>
+            callback(
+              Object.assign(new Error('Command failed: yt-dlp'), {
+                code: 1,
+                cmd: `yt-dlp ${args.join(' ')}`,
+              })
+            ),
+        });
+
+        await captureVideoFrame(url, 10, {}, logger as any);
+
+        expect(logger.error).toHaveBeenCalledWith(
+          expect.objectContaining({ cmd: expect.stringContaining(url) }),
+          'Error downloading video section for frame'
+        );
+      });
+
+      it('should log no such line when a frame comes', async () => {
+        const logger = makeLogger();
+        mockFrameRuns({ directRead: writeFrame });
+        await expect(captureVideoFrame(url, 10, {}, logger as any)).resolves.toMatchObject({
+          ok: true,
+        });
+        mockFrameRuns({ clipRead: writeFrame });
+        await expect(captureVideoFrame(url, 20, {}, logger as any)).resolves.toMatchObject({
+          ok: true,
+        });
+
+        // The second frame came from the clip, the last stage before the line.
+        expect(sections()).toBe(1);
+        expect(noImageLines(logger.warn)).toHaveLength(0);
+      });
+
+      it('should log the format of a reused lookup', async () => {
+        const logger = makeLogger();
+        let directReads = 0;
+        mockFrameRuns({
+          // The first call reads its frame from the stream. The second gets no frame from it.
+          directRead: (args, callback) =>
+            (++directReads === 1 ? writeFrame : exitOk)(args, callback),
+        });
+
+        await expect(captureVideoFrame(url, 10, {}, logger as any)).resolves.toMatchObject({
+          ok: true,
+        });
+        await expect(captureVideoFrame(url, 20, {}, logger as any)).resolves.toMatchObject({
+          ok: false,
+          reason: 'capture_failed',
+        });
+
+        expect(lookups()).toBe(1);
+        expect(noImageLines(logger.warn).map(([fields]) => fields.streamFormat)).toEqual([
+          chosenFormat,
+        ]);
+      });
+
+      it('should still read the stream when the format line is not a JSON object', async () => {
+        const inputs: string[] = [];
+        mockFrameRuns({
+          // yt-dlp prints NA when it knows none of the four fields.
+          lookup: 'vid123\n212\nNA\nhttps://cdn.example/stream.mp4\n',
+          directRead: (args, callback) => {
+            inputs.push(args[args.indexOf('-i') + 1]);
+            writeFrame(args, callback);
+          },
+        });
+
+        await expect(captureVideoFrame(url, 10)).resolves.toMatchObject({ ok: true });
+        expect(inputs).toEqual(['https://cdn.example/stream.mp4']);
+      });
+
+      it('should log a null format and a count of 0 when the lookup gives nothing', async () => {
+        // A null format with a count of 0 means that the lookup gave nothing. A null format
+        // with a count above 0 means that the format template does not work.
+        const logger = makeLogger();
+        mockFrameRuns({ lookup: '' });
+
+        await expect(captureVideoFrame(url, 10, {}, logger as any)).resolves.toMatchObject({
+          ok: false,
+          reason: 'capture_failed',
+        });
+
+        const lines = noImageLines(logger.warn);
+        expect(lines).toHaveLength(1);
+        expect(lines[0][0]).toEqual({
+          streamFormat: null,
+          streamUrlCount: 0,
+          clip: { ext: 'mp4', bytes: 9 },
+        });
+      });
     });
   });
 

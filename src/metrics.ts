@@ -9,7 +9,8 @@ import { Counter, Gauge, Histogram, Registry } from 'prom-client';
 import type { CacheKeyType } from './cache.js';
 import { version } from './version.js';
 
-const register = new Registry();
+// Exported for the contract test in metrics.test.ts. Other code records through the helpers below.
+export const register = new Registry();
 
 const defaultLabels = { service: 'api' };
 register.setDefaultLabels(defaultLabels);
@@ -70,13 +71,15 @@ export const subtitlesExtractionFailuresTotal = new Counter({
 /**
  * Requests this server makes to a platform's caption endpoint. The 429 that takes subtitles
  * down for a day is a budget on exactly these requests, and the budget is not documented
- * anywhere: counting them is the only way to learn how many fit in a day. `path` is always
- * `yt_dlp` since 1.5.8 and stays so the series continue. `outcome=error` includes a yt-dlp
- * run that failed before it reached the endpoint.
+ * anywhere: counting them is the only way to learn how many fit in a day. `path="yt_dlp"` is
+ * one track run (the direct fetch went in 1.5.8). `outcome=error` includes a yt-dlp run that
+ * failed before it reached the endpoint. `path="playlist"` is a playlist run (#105). The rules
+ * for it are in `countPlaylistRun` in youtube.ts. yt-dlp does not report how many tracks a
+ * run asked for, so `ok` there is a lower limit.
  */
 export const subtitleRequestsTotal = new Counter({
   name: 'subtitle_requests_total',
-  help: 'Requests to a platform caption endpoint, by outcome; path is yt_dlp (the direct fetch went in 1.5.8)',
+  help: 'Requests to a platform caption endpoint, by path and outcome. Path yt_dlp is one track run. Path playlist counts each delivered track and each failed run.',
   labelNames: ['platform', 'path', 'outcome'],
   registers: [register],
 });
@@ -125,10 +128,15 @@ export const ytDlpQueueLength = new Gauge({
 });
 
 // MCP metrics (labels set when used from MCP)
+/**
+ * `source` is the field of the same name in the "MCP tool call" log line. A deploy deletes
+ * the container log, so the log alone lost the widget/model split: on 2026-11-11 four
+ * releases in 80 minutes left 27 minutes of it (#115).
+ */
 export const mcpToolCallsTotal = new Counter({
   name: 'mcp_tool_calls_total',
-  help: 'MCP tool calls, counted when the call starts (failed calls included)',
-  labelNames: ['tool'],
+  help: 'MCP tool calls, counted when the call starts (failed calls included); source is widget or model',
+  labelNames: ['tool', 'source'],
   registers: [register],
 });
 
@@ -203,11 +211,13 @@ export function recordExpected404(method: string, route: string): void {
   http404ExpectedTotal.inc({ method, route });
 }
 
-export function recordCacheHit(kind: CacheKeyType): void {
+// `stream` is the frame stream lookup. It stays in process memory and is not a Redis key
+// type (ADR 007).
+export function recordCacheHit(kind: CacheKeyType | 'stream'): void {
   cacheHitsTotal.inc({ kind });
 }
 
-export function recordCacheMiss(kind: CacheKeyType): void {
+export function recordCacheMiss(kind: CacheKeyType | 'stream'): void {
   cacheMissesTotal.inc({ kind });
 }
 
@@ -219,27 +229,33 @@ export function recordUntriedTracks(platform: string, count: number): void {
   if (count > 0) subtitleTracksUntriedTotal.inc({ platform }, count);
 }
 
+const SUBTITLE_PATHS = ['yt_dlp', 'playlist'] as const;
 const SUBTITLE_OUTCOMES = ['ok', 'rate_limited', 'error'] as const;
 
 /**
- * Gives a platform all three series at zero before its first request goes out. A counter
- * that first appears already holding the value it was incremented to leaves `increase()`
- * nothing to diff against, so the first 429 after a restart produces no step and an alert
+ * Gives a platform all six series (two paths by three outcomes) at zero before its first
+ * request goes out, whichever path sends it. A counter that first appears already holding
+ * the value it was incremented to leaves `increase()` nothing to diff against, so the
+ * first 429 after a restart produces no step and an alert
  * built on it stays silent — which is the one moment the alert exists for. Measured on
  * 2026-09-23: a refusal at 15:00 UTC raised the series from nothing straight to 1, and the
  * rule saw a flat line.
  */
 export function primeSubtitleRequests(platform: string): void {
-  for (const outcome of SUBTITLE_OUTCOMES) {
-    subtitleRequestsTotal.inc({ platform, path: 'yt_dlp', outcome }, 0);
+  for (const path of SUBTITLE_PATHS) {
+    for (const outcome of SUBTITLE_OUTCOMES) {
+      subtitleRequestsTotal.inc({ platform, path, outcome }, 0);
+    }
   }
 }
 
 export function recordSubtitleRequest(
   platform: string,
-  outcome: 'ok' | 'rate_limited' | 'error'
+  outcome: (typeof SUBTITLE_OUTCOMES)[number],
+  path: (typeof SUBTITLE_PATHS)[number] = 'yt_dlp',
+  count = 1
 ): void {
-  subtitleRequestsTotal.inc({ platform, path: 'yt_dlp', outcome });
+  subtitleRequestsTotal.inc({ platform, path, outcome }, count);
 }
 
 export function setSubtitleRateLimitStrikes(platform: string, strikes: number): void {
@@ -271,8 +287,20 @@ export function setYtDlpProcessGauges(active: number, queued: number): void {
   ytDlpQueueLength.set(queued);
 }
 
-export function recordMcpToolCall(tool: string): void {
-  mcpToolCallsTotal.inc({ tool });
+export function recordMcpToolCall(tool: string, source: 'widget' | 'model'): void {
+  mcpToolCallsTotal.inc({ tool, source });
+}
+
+/**
+ * Gives every tool both source series at zero when the server starts. A widget series
+ * that first appears at 1 after a deploy leaves `increase()` nothing to diff against, so
+ * the first widget call of each tool after each deploy would be lost: the window an
+ * operator reads to judge a widget release (#115). Same reason as primeSubtitleRequests.
+ */
+export function primeMcpToolCalls(tools: readonly string[]): void {
+  for (const tool of tools) {
+    for (const source of ['widget', 'model']) mcpToolCallsTotal.inc({ tool, source }, 0);
+  }
 }
 
 export function recordMcpToolError(tool: string, reason: string): void {

@@ -7,6 +7,211 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-11-30
+
+### Security
+
+- Before you upgrade: if you mount a cookies file (`COOKIES_FILE_PATH`), make sure that uid 1000 can read it. For example, give it mode 0644, or make uid 1000 its owner. If uid 1000 cannot read the file, for example a file with mode 0600 that belongs to root on a Linux host, every tool call fails with an internal error, and the log shows `EACCES` for the cookies file. The same applies to any other file or directory that you mount into the container. The home directory is now `/home/node`, not `/root`, so move a mount under `/root`, such as a cache at `/root/.cache`, to `/home/node`.
+- Both images now run the server, yt-dlp and ffmpeg as the user `node` (uid 1000), not as root (#131). yt-dlp and ffmpeg read pages and media from the internet. Before this, a bug in one of them ran as root in the container, and an escape from the container was easier. The private copy of the cookies file still has mode 0600, and now `node` owns it.
+- Before you upgrade: if your proxy or gateway forwards the `Origin` header of a browser client to `/mcp`, set `MCP_ALLOWED_ORIGINS`. Otherwise those requests get HTTP 403.
+- Before you upgrade: if an old configuration still sets `MCP_ALLOWED_ORIGINS`, make sure that the value is correct, or remove it. Before 1.0.0, the server read a variable with this name for the legacy SSE endpoint, but it never enforced the list. The value now applies to `/mcp` and replaces the loopback default.
+- The MCP HTTP server refuses a request to `/mcp` from a web origin that the operator did not allow (#82). An origin is the scheme, host and port of a web page. A `POST`, `GET` or `DELETE` request with an `Origin` header that is not allowed gets HTTP 403 and a JSON-RPC error with code -32000, and no tool runs. The MCP spec requires this rule against DNS rebinding, in which a hostile web page points its own domain name at your server. On 2026-10-07, a local 1.5.21 build answered such a request with HTTP 200 and the tool list.
+- A request without `Origin` works as before, and most MCP clients run outside a browser and send none. `/health`, `/metrics`, stdio and the REST API do not change.
+- A refused request writes one warning with the hostname of the origin, and sends nothing to Sentry.
+- The new variable `MCP_ALLOWED_ORIGINS` lists the allowed origins, comma separated, such as `https://app.example.com`. If it is not set, only loopback origins pass: `localhost`, `127.0.0.1` and `[::1]`, on any port, over http or https. A value replaces this default, and `*` turns the rule off.
+- The server writes one warning at start for each entry of `MCP_ALLOWED_ORIGINS` that is not an http or https origin, such as `null`, a value in quotes or an origin with a path, and drops that entry. If no entry is left, the server refuses every `Origin`. The server does not fail to start for a bad value.
+- `MCP_ALLOWED_ORIGINS` only stops the 403. The server answers no CORS preflight. So a browser page on another origin that calls `/mcp` directly also needs CORS handling in front of the server.
+- The MCP SDK is now 1.32.2, up from 1.30.0 (#130). The MCP HTTP server now refuses a JSON-RPC batch of more than 100 messages with HTTP 400 and code -32600. Before this, a batch had no length limit, so one long batch was able to block the server for all other callers (GHSA-f897-62hf-6gxq). The `initialize` and `tools/list` answers do not change.
+- The SDK fix for GHSA-46jr-4wx8-v453 is an option, `maxToolInputElements`, and this server does not set it. No tool input has an array or a record, and the server refuses a body over 1 MiB. In a test on 2026-11-27, a 1 MiB tool call used at most 37 MB of heap for 86 ms, with or without the option.
+- Other production dependencies are now on fixed versions too: zod 4.6.7, fastify 5.12.8, `@sentry/node` 10.78.0, and the packages under them and under the SDK. One of them is a new major version: `@hono/node-server` 2.1.11, the adapter between Node and the SDK for each MCP HTTP request. On 2026-11-26, `npm audit --omit=dev` reported 30 vulnerable packages (1 critical, 12 high, 17 moderate), and now it reports 4 (1 high, 3 moderate). The 4 are `@fastify/swagger-ui` 5.2.5, which serves the `/docs` page of the REST API, and packages under it. Their advisories need a route guard, an `allowedPath` filter, a glob walk that an AbortSignal stops, or a glob pattern from a caller. This server has none of these.
+- `@fastify/multipart` and the package under it, `@fastify/busboy`, are no longer in the images (#136). No code used them. On 2026-11-26, `npm audit --omit=dev` listed two high advisories for `@fastify/busboy`, and the update above already fixed them.
+- The release build now uses fixed versions of the tools that it downloads (#135). Before this, two builds of the same tag were able to get different code. The workflows name each GitHub Action by a full commit SHA, not by a tag that its owner can move. The images get Deno 2.9.8 from a fixed image, not from an install script with no version. The job that publishes to the MCP Registry runs `mcp-publisher` 1.8.21, and only after it checks the SHA-256 sum. Dependabot opens PRs for new actions and base images, and a weekly workflow opens an issue for a new `mcp-publisher`. yt-dlp still gets the newest version in each build, on purpose. The images no longer have `unzip`, because only the old Deno install script used it.
+- The MCP SDK 2.4.0 (#83) carries its own copy of fast-uri 3.1.8 inside its files, for its Ajv validator. fast-uri 3.1.8 has four advisories from 2026-10-23, and 3.1.9 fixes them. This server never calls that copy: the SDK builds Ajv only to check the answer to an elicitation, and this server sends no elicitation. On 2026-11-28, a test run counted 0 calls into the copy for every kind of request. `npm audit` does not see the copy. The next SDK release, 2.5.0, builds it with fast-uri 3.1.9.
+
+### Added
+
+- The new tool `open_subtitle_file` shows a local `.srt` or `.vtt` file in the ChatGPT desktop app as timed, searchable cues (#76). When a user opens such a file, ChatGPT calls the tool, and the new widget reads the file from ChatGPT. The file does not go to the server, and the call makes no request to a platform. The model cannot call the tool (`visibility: ["app"]`), and the log line of the call holds neither the file name nor its URI. The ChatGPT web and mobile apps do not open files in apps. A file without cues that the widget can read shows a text that says what to check, and so does a file that is not UTF-8. In `mcp_tool_calls_total` and in the log line, the calls of this tool have `source` `model`, because ChatGPT makes them without the mark of a widget call.
+- The widgets now read WebVTT times without hours, such as `01:02.500`. Before this, they dropped such cues.
+- `WHISPER_MAX_CONCURRENCY` (default `2`) limits how many speech-to-text jobs run at once (#132). A call that needs a new job above the limit gets HTTP 503 "server busy" at once. A call for the same video, language and format still joins the running job. Before this, the number of jobs had no limit, each job held its whole audio file in memory, and in API mode each job cost money. `0` sets no limit.
+- The MCP HTTP server now serves the MCP protocol version 2026-07-28 next to the 2025 versions, on the same `POST /mcp` (#85). Before this, it answered a 2026-07-28 request with HTTP 400 and code -32000. Clients that speak both versions, such as Claude Code and the SDK 2.x clients in auto mode, then fell back to `initialize`, and a client that speaks only 2026-07-28 failed. Now such a client gets `server/discover` and each answer of the new version, with `resultType` and the cache hints of the SDK (`ttlMs: 0`, `cacheScope: "private"`). A client that starts with `initialize` gets the same answers as before. There is one exception: a server fault now carries the id of the request, not `id: null`. The REST API does not change.
+- The stdio server (`npm run start:mcp`) now serves MCP 2026-07-28 too (#86). A client that sends `server/discover` gets 2026-07-28. A client that starts with `initialize` gets the same answers as before. The "MCP tool call" line of a stdio call also has the `era` field.
+- The first stdio answer no longer waits for the request to GitHub that looks up the newest yt-dlp release. Before this, the server sent no answer until that request ended, which took up to 10 s. Clients that speak both versions wait about 3 s (Claude Code) to 60 s (TypeScript SDK 2.x) for an answer to `server/discover`, and then fall back to `initialize`. Now only the local yt-dlp version check runs before the first answer, so a missing yt-dlp still stops the server with exit code 1 before it writes anything. The GitHub request runs after the server starts, and it stops when the client closes the connection. The warning about an old yt-dlp does not change.
+- A 2026-07-28 answer is an SSE stream with a comment every 15 s, as a 2025 answer is. A proxy with an idle timeout therefore keeps a long tool call open.
+- The "MCP tool call" log line has a new field, `era`: `modern` for a 2026-07-28 call and `legacy` for a 2025 call. The share of `legacy` calls tells when the 2025 versions can go. The other fields, the metrics and the Sentry log "MCP tool call" do not change.
+- A request that the server refuses with a 4xx answer of the MCP protocol, such as a missing `Mcp-Method` header or an unsupported version, writes one warn line with the HTTP status, the JSON-RPC code, the JSON-RPC method and the `MCP-Protocol-Version` header. It sends nothing to Sentry. A server fault writes an error line and goes to Sentry.
+- `TRUST_PROXY` names the proxies that the REST API trusts for `X-Forwarded-For` (#133). The value is a comma-separated list of addresses and CIDRs, or `true`. The REST API does not start with a number of hops or with a value it cannot read: fastify 5.12 trusts no proxy for a number of hops. Then `RATE_LIMIT_MAX` counts each client address. Before this, behind a reverse proxy, all callers shared the one bucket of the proxy address. If `TRUST_PROXY` is not set, the REST API ignores `X-Forwarded-For`, as before. Use the addresses of your proxies. With `true`, the first address in `X-Forwarded-For` counts. Most proxies add to the header that the caller sent, so a caller could then send any address and get a new bucket for each one.
+
+### Changed
+
+- The Sentry log "MCP tool call" now holds two more attributes (#189). `vid` is the video key of the stdout line: 12 hex characters of a one-way hash of the YouTube video id, or of the address for a call without a video id, such as a playlist or a video on another platform. A call without a valid address has no `vid`. `explicit` is true when the call passed `type` or `lang`. With them, Sentry shows the calls of one user on one video. The log still holds no address and no video id. Anyone with access to Sentry who knows a video can compute its key and check whether a user called it.
+- `get_playlist_transcripts` now asks for at most 10 videos when `maxItems` is not given, and it refuses a `maxItems` above 20 with an input error (#132). Before this, a call without `maxItems` asked for a caption track for each video of the playlist until the 90-second limit. Each track request uses the caption quota of the server's IP address, and a limit there stops captions for every caller. A client that needs more than 20 videos makes several calls with `playlistItems`.
+- The REST API sends no CORS headers when `CORS_ALLOWED_ORIGINS` is not set (#133). Before this, it allowed every origin. Any web page that a user opened could then call a REST API that the browser could reach, such as `http://localhost:3000`, and read the answer. With `COOKIES_FILE_PATH` set, the answer could hold videos that only the account of the operator can see. If a browser app of another origin calls your REST API, set `CORS_ALLOWED_ORIGINS` to its origin before you upgrade. The MCP HTTP server still sends no CORS headers.
+- yt-dlp now loads only the extractors of the 11 supported platforms (ADR 009). A post on a supported site that points to a video on another site, such as Imgur or Streamable, now fails as `unavailable`.
+- Links on `fb.watch`, `fb.com` and `v.redd.it`, and the share links `facebook.com/share/…` and `reddit.com/r/<sub>/s/…`, are no longer accepted. The caller gets the invalid-URL text, which asks for the full page link. In yt-dlp, only the generic extractor opens these links. If `CANARY_URL` is such a link, set it to a full link before the upgrade, or every probe fails.
+- `YT_DLP_EXTRA_ARGS` can no longer change the extractor list. The server adds `--use-extractors` after it.
+- "No suitable extractor" from yt-dlp now gets the class `unavailable`. Before this, it got `unknown`, and the caller heard "retry once".
+- The MCP server answers some malformed requests in a new way, because of the new SDK, `@hono/node-server` and fastify:
+  - A `tools/call` or `prompts/get` without `arguments` now gets the same answer as one with empty arguments. The text "Required" is now "Required at url". `search_videos` now answers "Query is required for search.", and the call counts in the tool metrics and the "MCP tool call" logs.
+  - The empty 202 answer to a notification has no `Content-Type` header.
+  - A path with a bad percent escape, for example `/%zz`, now gets the 400 answer of fastify, which is not JSON-RPC, for every method. Before this, only GET and POST got it, and other methods got the JSON-RPC 404.
+- The REST metrics count `GET /docs/` under `route="/docs"`. The `route="/docs/"` series of `http_requests_total` stops.
+- Each widget is about 123 KB larger, 32 KB with gzip, because the widgets bundle zod, and zod 4.6.7 is larger than 4.3.6. The widgets work the same.
+- In Sentry, the span of an HTTP request gets two new attributes. `url.full` has the same value as `http.url`, and `url.path` is `http.target` without the query string. The request handler span is now `request_handler.fastify` (it was `request-handler.fastify`), and the hook spans name `@sentry/instrumentation-fastify`. Each Sentry log also gets the SDK attribute `sentry.timestamp.sequence`. The attributes that the server sets on the "MCP tool call" log do not change. As before, no request header and no IP address goes to Sentry.
+- The server runs on the MCP SDK 2.x packages, `@modelcontextprotocol/server` 2.4.0 and `@modelcontextprotocol/node` 2.1.2, instead of `@modelcontextprotocol/sdk` 1.32.2 (#83). SDK 1.x will never get MCP 2026-07-28. The widgets use `@modelcontextprotocol/ext-apps` 2.0.4, up from 1.7.4.
+  - The server still serves only the protocol versions that start with `initialize`, 2024-10-07 to 2025-11-25. A `server/discover` request with `MCP-Protocol-Version: 2026-07-28` still gets HTTP 400 with -32000, so a client that speaks both versions falls back to `initialize`.
+  - The SDK 2.x packages have the Apache-2.0 license. `@modelcontextprotocol/sdk` 1.x has the MIT license.
+  - The images no longer carry Express and about 60 other packages that only SDK 1.x used.
+- The tool schemas are zod v4 objects instead of zod 3 objects (ADR 010). `tools/list` changes in three ways, and the output schemas do not change:
+  - The input schemas of the 8 tools no longer have `additionalProperties: false`. A call with an unknown argument key still runs, and the server drops the key, as before.
+  - `response_limit` of `get_transcript` and `get_raw_subtitles`, `maxItems` of `get_playlist_transcripts` and `offset` of `search_videos` get `maximum: 9007199254740991`. This is the largest safe integer in JavaScript, so no value that worked before fails now.
+  - The tools no longer have `execution: {"taskSupport":"forbidden"}`. MCP 2026-07-28 removed this field.
+- If you publish this server as a ChatGPT app, OpenAI can hold its tools for review until you approve the 8 changed input schemas.
+- Some answers that the SDK makes are new:
+  - A `tools/call` of an unknown tool gets the JSON-RPC error -32602 "Tool <name> not found". Before, it got a tool result with `isError` and the text "MCP error -32602: Tool <name> not found". MCP 2026-07-28 makes this a protocol error.
+  - A tool call with bad arguments still gets a tool result with `isError`, but the text has a new form, without the "MCP error -32602: " prefix. For example, "MCP error -32602: Input validation error: Invalid arguments for tool get_transcript: String must contain at least 1 character(s) at url" is now "Input validation error: Invalid arguments for tool get_transcript: url: Too small: expected string to have >=1 characters".
+  - A `resources/read` of an unknown URI gets -32602 "Resource not found: <uri>", with the URI in `data.uri`. Before, the text was "MCP error -32602: Resource <uri> not found".
+  - A `resources/read` with a value that is not a URI gets -32602 "Resource URI <value> is invalid". Before, it got -32603 "Invalid URL".
+- The `initialize` answer changes in two ways, over HTTP and over stdio (#84):
+  - It says `listChanged: false` for tools, resources and prompts. Before, it said `true`, but these lists never change while the server runs. Under MCP 2026-07-28, `true` lets a client hold a `subscriptions/listen` stream open with no time limit.
+  - It declares the MCP Apps extension: `capabilities.extensions["io.modelcontextprotocol/ui"]` is `{}`.
+- A read of `transcriptor://transcript/{videoId}` that fails for a cause that the REST API answers with 400 or 404 now gets -32602, with `data.uri` (#84). Examples are no tracks, the track list of ADR 006, a removed video and a bad id. Before, it got -32603. The text does not change. A cause that the REST API answers with 5xx, such as a busy server or a bot check, still gets -32603.
+- Each widget is about 215 KB smaller, 47 KB with gzip, with ext-apps 2.0.4. ext-apps 2.0.4 uses the same version of the protocol between a widget and its host as 1.7.4 (2026-01-26).
+
+### Fixed
+
+- `tools/list` now labels all 16 input and output schemas of the 8 tools `"$schema": "https://json-schema.org/draft/2020-12/schema"` instead of draft-07, over HTTP and over stdio (#80). The MCP SDK adds the draft-07 label and has no option to change it. Some Claude apps refuse each call to a tool with a draft-07 output schema, before the call reaches the server. anthropics/claude-code#88882 names Cowork, desktop chats that are linked to a computer, and Claude Code builds from about 2.1.229 to 2.1.240. Nobody reproduced the failure with this server yet. The schemas use only keywords that mean the same in both versions, so nothing else in `tools/list` changes, and the REST API does not change.
+- A client whose validator knows only draft-07 can now fail on the new label: a TypeScript MCP SDK 1.x client that passes its own default Ajv throws in `listTools`. Since revision 2025-11-25, the MCP spec makes 2020-12 the default version of JSON Schema.
+- If you publish this server as a ChatGPT app, OpenAI can hold its tools for review until you approve the 16 changed schemas.
+
+## [1.5.40] - 2026-11-26
+
+### Fixed
+
+- Four failure texts from Instagram and TikTok now get a class (#128). Before this, they got `unknown`, and the caller heard "Retry once". Instagram's "You have exceeded the rate-limit for accessing posts anonymously" is now `rate_limited`: the caller hears "do not retry" and gets a 502. On a caption download it also starts the caption hold for Instagram, the same as a 429 (ADR 002). The hold is per platform, so YouTube and the other platforms are not held. Off YouTube, an audio download for speech-to-text now also clears the caption hold of its platform. Before this, only a caption track cleared it, and most Instagram posts have none, so an Instagram hold would have grown to an hour and stayed there. Instagram's "This content isn't available to everyone" is now `age_restricted`. Instagram's "There is no video in this post" and TikTok's "Video not available, status code <n>" are now `unavailable`. The caller texts of the classes do not change. In metrics these failures now count under their class instead of `not_found`.
+
+## [1.5.39] - 2026-11-20
+
+### Fixed
+
+- `subtitle_requests_total` now counts the caption requests of `get_playlist_transcripts` (#105). Before this, a playlist run could start the caption hold and leave the counter unchanged. `subtitle_rate_limit_strikes` then went up with no `rate_limited` request to explain it. Playlist runs use the new label value `path="playlist"`. Each track that a run delivers adds 1 to `outcome="ok"`. A run that gets a 429 adds 1 to `outcome="rate_limited"`. A run with a bot check, a timeout or an extractor failure adds 1 to `outcome="error"`. A run that fails for another reason adds 1 to `outcome="error"` only when it delivered no track. In a run that delivered tracks, such a failure comes from one item, for example a private video, and that item sent no caption request. A run that stops at `maxItems` is not a failure. The verbose replay of a failed run (`YT_DLP_VERBOSE_ON_ERROR=1`) counts as a run too. yt-dlp does not report how many tracks a run asked for, so `ok` is a lower limit. Each platform gets the three new series at zero before its first caption request. `path="yt_dlp"` keeps its meaning: one track run. A query that sums over all paths now also counts playlist runs.
+
+## [1.5.38] - 2026-11-20
+
+### Fixed
+
+- A transcript call for a private or removed video now stops after the first caption run (#117). Before this, the server also read the video info and, with speech-to-text on, downloaded the audio. Those runs failed for the same reason. In one burst of 49 private videos on a server with speech-to-text on, each call made three runs and took 4.3 s (median). A call without `lang` still answers with the track list when the video's listing worked. The error text, the metric reason and the outcome of the run in `subtitle_requests_total` do not change.
+
+## [1.5.37] - 2026-11-20
+
+### Added
+
+- Sentry can count the users who meet errors (#118). Set the new `SENTRY_USER_HASH_SECRET` behind a gateway that sends `x-mcpal-user-id` on each tool call. Each tool call then sends one Sentry log, "MCP tool call", with a user id: 16 hex characters of an HMAC of the gateway id. The log also holds the tool, the outcome, the reason, the "no subtitles" answer, the platform and the source. A call whose caller left before the answer has `cancelled: true` and keeps its own reason. The log holds no address and no video id. It has its own trace id, so Sentry does not link it to the error report or the trace of the call. No Sentry event gets the user id.
+
+### Fixed
+
+- A restart lost the Sentry logs and events of its last seconds, because `process.exit` skips the flush of the Sentry SDK. The server now waits up to 2 s for Sentry before it exits, also when the shutdown timeout forces the exit.
+
+## [1.5.36] - 2026-11-20
+
+### Changed
+
+- `mcp_tool_calls_total` has a new `source` label (#115). Its value is `widget` for a call from a widget and `model` for all other calls, the same as the `source` field of the "MCP tool call" log line. Before this, only the log line had the source, and a deploy deletes the container log: after four releases in 80 minutes on 2026-11-11, the log showed the source for the last 27 minutes only. Both series of every tool are there at 0 from the start of the server, so `increase()` also counts the first call after a deploy. A query that does not aggregate this counter now gets two series for each tool. To get one series for each tool, use `sum by (tool) (...)`.
+
+## [1.5.35] - 2026-11-20
+
+### Fixed
+
+- When the audio download for speech-to-text fails because of a bot check, a rate limit, a timeout or an extractor error, `get_transcript`, `get_raw_subtitles` and REST `/subtitles` now answer with the 502 error for that class (#104). Before this, the caller got the 404 "no subtitles" answer with `answer=stt_failed`, which is wrong information about the video. The "MCP tool call" log line now has the matching `reason` and no `answer`. A rate limit here does not start the caption hold (ADR 002). The server makes the same yt-dlp runs as before. Other failed downloads, a video that is too long, and speech-to-text that gives no text keep their current answers. This includes a video with no format that the audio download can take (#63, #108): it is about the video, not the platform.
+
+## [1.5.34] - 2026-11-20
+
+### Fixed
+
+- `get_video_frame` now asks for an H.264 stream first (#116). Before this, the server could select a VP9 stream that YouTube sends over HLS (for example formats 605, 606, 612 and 616), although the video had an H.264 stream of the same size. The capture then ended with the 404 answer "Could not capture a frame". In the first 11.5 hours of 1.5.32, 7 of 13 failed captures had this pattern, and none had an H.264 stream. The ffmpeg of the image has the VP9 decoder, but it finds no video stream in HLS VP9.
+- When no H.264 stream fits the width, the server now asks for a stream that is not HLS before it takes an HLS stream. A video that has only HLS streams without H.264 gets the same choice as before.
+- The same change selects H.264 instead of AV1 on Bilibili, where 4 more captures failed. The cause of those failures is not known, so this release does not claim to fix them.
+- The number of runs for each call does not change.
+
+## [1.5.33] - 2026-11-18
+
+### Changed
+
+- Terms of Service 1.3 and Privacy Policy 1.3 describe an optional paid plan for the hosted Service. They take effect on 2026-12-14, 30 days after the notice, and for a buyer from the moment of the purchase. The free allowance per UTC day stays, and it can be different for each tool. The paid plan removes the daily allowance for one person, within a fair use rule. The operator of the MCPal platform sells the plan and Stripe processes the payment. The Terms give the rules for the price, the renewal, the cancellation and a refund in the first 14 days. Self-hosting does not change.
+- Privacy Policy 1.4 says what the hosted Service sends to Sentry (#118). It sends fault reports, performance traces for a sample of requests, and usage logs with a pseudonymous user id. The log lines in reports and traces can include the submitted address and search terms. Sentry gets no request bodies, no cookies, no IP address of the request and only a few named facts from the request headers. The policy treats this data as pseudonymous, because the request id in it links to the usage records of MCPal. Version 1.4 takes effect on 2026-12-14, the same day as 1.3, and replaces it.
+
+### Fixed
+
+- Sentry got request headers and request bodies, which the privacy policy rules out. By default, the Sentry SDK adds every request header and up to 10 KB of the request body to an error event. The span of a sampled request also holds the request headers and the caller's IP. Behind the hosted gateway, the headers include the user id (`x-mcpal-user-id`), and the body holds the tool arguments. Error events and spans now hold no request headers, no request body, no cookies and no IP address from the request, also with `SENTRY_SEND_DEFAULT_PII=true`. Two facts from the headers stay on the request span as fixed values: `mcp.protocol.version` and `mcp.client.family` (`codex`, `openai`, `claude`, `cursor`, `opencode`, `google` or `other`).
+
+## [1.5.32] - 2026-11-12
+
+### Fixed
+
+- Calls for one video that start in the same millisecond no longer share a temporary file. Before this, two `get_transcript` calls with different languages could both get the track of one language, and frame calls could read the clip of another timestamp. Audio downloads had the same problem. Each call now has its own file name.
+
+## [1.5.31] - 2026-11-12
+
+### Added
+
+- A `get_video_frame` capture that ends with the 404 answer "Could not capture a frame" now logs one warn line, "Frame capture produced no image" (#90). In one week of production logs (2026-10-23 to 2026-10-29), 240 frame calls on YouTube ended with the ffmpeg error "Output file #0 does not contain any stream". No log line said which format the server chose. Identical calls that share a capture share the line, so the count of lines can be lower than the count of 404 answers. A call that ends in a timeout, a busy answer or a refusal from the platform logs no such line. The answers of the tool, the "MCP tool call" log line and the metrics do not change.
+- The new line has three fields and holds no URL:
+  - `streamFormat`: the `format_id`, `protocol`, `ext` and `vcodec` of the chosen format.
+  - `streamUrlCount`: the number of stream URLs.
+  - `clip`: the extension and the size in bytes of the clip, or `null` when there was no clip. A clip is a short download of the video.
+- The stream lookup, one yt-dlp run that finds the stream URLs, now also prints the chosen format. It is still one run.
+
+## [1.5.30] - 2026-11-12
+
+### Fixed
+
+- The frame log lines "Direct stream frame capture failed, trying section download fallback" and "Error capturing video frame" no longer hold a stream URL or a proxy URL (#90). They show `<url>` in place of each one. A stream URL holds a signature and the IP address of the server, and a proxy URL can hold a password.
+- A run of frames from one video no longer starts a stream lookup for each frame (#87). A lookup is one yt-dlp run of about 2.9 s that reads the length and the stream URLs of the video. In the week to 2026-10-29, 87% of about 7,800 frame calls were for a video that the server looked up in the previous 10 minutes. A frame call now reuses the lookup of an earlier call for the same URL and width for 5 minutes, and calls that come at the same time wait for one lookup. The lookup stays in process memory, because it holds signed stream URLs. Decision: [ADR 007](docs/adr/007-frame-stream-lookup-reuse.md).
+- A lookup that fails with a known reason, such as a private video or a timeout, leaves the map, and the call answers with that reason. If a lookup fails for an unknown reason, has no stream, or no stream gives a frame, the server drops the lookup and the call takes the section download, a yt-dlp download of a short clip at the timestamp. A read that the server refuses before ffmpeg starts (503 `busy`, or no time left) keeps the lookup. The answer that a timestamp is beyond the duration also keeps it.
+- A frame call can still get a frame for up to 5 minutes after a video becomes private or is removed, if its stream URLs still work.
+- Frame calls of one video that run at the same time no longer share a temporary file.
+
+### Changed
+
+- `get_video_frame` gives the exact answer for a private, removed, geo-blocked or age-restricted video when the section download reports it. Before this, the call gave the general answer that the server could not read the video stream.
+- A `get_video_frame` call copies the cookies file only when it runs yt-dlp. A call that reuses a lookup and gets a frame from its direct read makes no copy.
+- `cache_hits_total` and `cache_misses_total` have a new label value, `kind="stream"`. A hit is a reused lookup. A miss is a lookup that the server starts, or tries to start, so a lookup refused with 503 `busy` also counts. A sum over all kinds now shows a different total. To keep the old total, leave out `kind="stream"`.
+
+## [1.5.29] - 2026-11-11
+
+### Changed
+
+- The MCP image no longer shows the lines of npm itself, for every npm command (#81). The default HTTP command loses the npm banner from its container log, and the npm error lines when the server exits with an error. A failure before the server starts, such as a missing script, now exits 1 with an empty stderr. The log lines of the server do not change. To get the npm lines back, run the image with `-e NPM_CONFIG_LOGLEVEL=notice`. The REST API image does not change.
+
+### Fixed
+
+- The stdio command wrote the npm script banner to stdout before the first MCP message (#81). In a local run of 1.5.21 on 2026-10-07, npm printed four lines there, and the TypeScript SDK 1.x client reported a parse error for each one. The MCP image now sets `NPM_CONFIG_LOGLEVEL=silent`, so the first stdout line is the answer of the server. For a local stdio server, the README now runs `npm run --silent start:mcp`.
+- The stdio step of the MCP smoke test now fails when the first stdout line is not JSON (#81).
+- `make docker-run-mcp-stdio` no longer writes its own command line to stdout before the server starts (#81).
+
+## [1.5.28] - 2026-11-11
+
+### Fixed
+
+- A playlist call on a channel with no videos or shorts tab failed as an unknown error. It now says that the content is not available (#109).
+
+## [1.5.27] - 2026-11-11
+
+### Fixed
+
+- Transcription of a Facebook video failed with "Requested format is not available", because its formats have no codec fields. The audio run now falls back to the best format of any kind when no other format matches. When that format has no sound, the run fails as before, and the server now deletes the downloaded video. If you set `YT_DLP_AUDIO_FORMAT` to the old default, remove it or add `/best`: your value overrides the new default (#108).
+
+## [1.5.26] - 2026-11-11
+
+### Fixed
+
+- A video whose downloaded audio was longer than `WHISPER_MAX_DURATION_SECONDS` got the `stt_failed` answer, and a repeat call downloaded the audio again. Now it gets the `too_long` answer, and the server keeps the measured length in memory (up to 1000 URLs), so a repeat call starts no audio run (#107).
+
+## [1.5.25] - 2026-11-11
+
+### Fixed
+
+- The search, video info and video frame widgets, and the subtitle panel, now show the text of a failed call (#106). Before, they showed their own fixed line ("No results found.", "Failed to load video info.", "Failed to capture frame.", "No subtitles available."), so the user did not see why a call failed. This matters most behind a gateway that refuses calls at a daily limit: its answer names the reset time, and the search widget showed "No results found." in its place. A failed call with no text keeps the fixed line. An `https` address in the text is a link that opens through the host, in these widgets and in the transcript widget. A UTC timestamp in the text (`2026-11-17T00:00:00.000Z`) shows as a date and a time in the language and the time zone of the browser (`17 Nov 2026, 01:00`). Tools, schemas and error texts do not change.
+
 ## [1.5.24] - 2026-11-03
 
 ### Fixed

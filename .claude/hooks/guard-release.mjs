@@ -22,6 +22,12 @@ const tryGit = (cwd, ...args) => {
     return '';
   }
 };
+// The repo that origin points at, so that the hook can tell a branch of this repo from one in a fork's parent.
+const originRepo = (cwd) => {
+  const url = tryGit(cwd, 'remote', 'get-url', 'origin');
+  const match = url.match(/github\.com[:/]([^/]+)\/([^/]+?)(?:\.git)?$/);
+  return match ? `${match[1]}/${match[2]}` : '';
+};
 
 function refuse(message) {
   process.stderr.write(`Blocked release tag: ${message}\n`);
@@ -110,7 +116,7 @@ function check({ tag, target, dir }) {
   let pr;
   try {
     const prs = JSON.parse(
-      run(dir, 'gh', ['api', `repos/{owner}/{repo}/commits/${sha}/pulls`, '--jq', '[.[] | select(.merged_at) | {number, ref: .head.ref, head: .head.sha, merge: .merge_commit_sha, sameRepo: (.head.repo.full_name == .base.repo.full_name)}]']),
+      run(dir, 'gh', ['api', `repos/{owner}/{repo}/commits/${sha}/pulls`, '--jq', '[.[] | select(.merged_at) | {number, ref: .head.ref, head: .head.sha, merge: .merge_commit_sha, headRepo: .head.repo.full_name}]']),
     );
     pr = prs.find((p) => p.merge === sha);
   } catch (e) {
@@ -119,21 +125,26 @@ function check({ tag, target, dir }) {
   if (!pr) refuse(`${sha.slice(0, 7)} is not the merge commit of a merged PR. Tag the "Merge pull request #N" commit on main.`);
 
   const tips = new Map([[pr.head, 'PR head at merge']]);
-  // A fork's branch name can match an unrelated branch in this repo, so branch tips count only for branches of this repo.
-  if (pr.sameRepo) {
+  // The PR can belong to another repo in the network: a fork runs this hook for an upstream PR.
+  // Read the branch from the repo that owns it, because a late review fix lands there.
+  if (pr.headRepo && pr.ref) {
+    const remote = originRepo(dir) === pr.headRepo ? 'origin' : `https://github.com/${pr.headRepo}.git`;
     let remoteTip = '';
     try {
-      remoteTip = run(dir, 'git', ['ls-remote', '--exit-code', 'origin', `refs/heads/${pr.ref}`]).split(/\s/)[0];
+      remoteTip = run(dir, 'git', ['ls-remote', '--exit-code', remote, `refs/heads/${pr.ref}`]).split(/\s/)[0];
     } catch (e) {
       // Exit 2 means that the branch is gone. Any other failure hides a possible late commit.
-      if (e.status !== 2) refuse(`origin did not answer for branch ${pr.ref} (${String(e.stderr || e.message).trim()}). The branch can hold late review fixes.`);
+      if (e.status !== 2) refuse(`${pr.headRepo} did not answer for branch ${pr.ref} (${String(e.stderr || e.message).trim()}). The branch can hold late review fixes.`);
     }
     if (remoteTip) {
-      if (tryGit(dir, 'cat-file', '-t', remoteTip) !== 'commit') tryGit(dir, 'fetch', '-q', '--no-write-fetch-head', 'origin', pr.ref);
-      tips.set(remoteTip, `origin/${pr.ref}`);
+      if (tryGit(dir, 'cat-file', '-t', remoteTip) !== 'commit') tryGit(dir, 'fetch', '-q', '--no-write-fetch-head', remote, pr.ref);
+      tips.set(remoteTip, `${pr.headRepo}/${pr.ref}`);
     }
-    const localTip = tryGit(dir, 'rev-parse', '-q', '--verify', `refs/heads/${pr.ref}`);
-    if (localTip) tips.set(localTip, `local ${pr.ref}`);
+    // A local branch shares its name with a branch of this repo only when origin owns it.
+    if (remote === 'origin') {
+      const localTip = tryGit(dir, 'rev-parse', '-q', '--verify', `refs/heads/${pr.ref}`);
+      if (localTip) tips.set(localTip, `local ${pr.ref}`);
+    }
   }
 
   const missing = [];

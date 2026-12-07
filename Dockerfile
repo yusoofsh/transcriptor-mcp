@@ -1,8 +1,8 @@
-# Build and runtime use the same maintained LTS baseline.
-FROM node:24-bookworm-slim AS builder
-
 # Deno, the JS runtime for yt-dlp, at a fixed version (#135). Dependabot updates this tag.
 FROM denoland/deno:bin-2.9.8 AS deno
+
+# Build and runtime use the same maintained LTS baseline.
+FROM node:24-bookworm-slim AS builder
 
 # ============================================
 # Stage 1: Build

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The job that publishes to the MCP Registry now runs `mcp-publisher` 1.8.41, up from 1.8.21.
+
 ## [1.6.0] - 2026-11-30
 
 ### Security
